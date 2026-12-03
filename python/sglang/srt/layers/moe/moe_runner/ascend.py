@@ -43,6 +43,9 @@ from sglang.srt.runtime_context import get_parallel
 
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     """Whether gmm1 runs matmul+swiglu+requant fused (no separate activation)."""
+    if envs.SGLANG_NPU_MOE_FORCE_UNFUSED_GMM1.get():
+        return False
+
     # The fused gmm1 kernel (npu_grouped_matmul_swiglu_quant_v2) applies plain
     # SiLU with no clamp. Models whose activation is SiLU-with-clamp
     # (swiglu_limit, e.g. DSV4) must keep the unfused path so the clamp is

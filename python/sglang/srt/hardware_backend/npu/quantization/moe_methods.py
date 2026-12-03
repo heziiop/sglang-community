@@ -1224,11 +1224,12 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         weight_prefix: str,
         group_list_type,
     ) -> torch.Tensor:
+        # Unfused SwiGLU may also supply unquantized activations to w2.
+        if pertoken_scale is None:
+            hidden_states, pertoken_scale = torch.ops.npu.npu_dynamic_mx_quant(
+                hidden_states, dst_type=torch.float8_e4m3fn
+            )
         if weight_prefix == "w13":
-            if pertoken_scale is None:
-                hidden_states, pertoken_scale = torch.ops.npu.npu_dynamic_mx_quant(
-                    hidden_states, dst_type=torch.float8_e4m3fn
-                )
             pertoken_scale = pertoken_scale.reshape(
                 hidden_states.shape[0], hidden_states.shape[1] // 64, 2
             )
