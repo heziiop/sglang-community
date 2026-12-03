@@ -1375,6 +1375,8 @@ class Envs:
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
+    # DeepSeek-style MoE gates: BF16/FP16 matmul directly produces FP32 logits.
+    SGLANG_NPU_MOE_GATE_FP32_OUTPUT = EnvBool(False)
     # Run Ascend MoE GMM1 separately from SwiGLU and requantization.
     SGLANG_NPU_MOE_FORCE_UNFUSED_GMM1 = EnvBool(False)
     # Quantize BF16/FP16 GMM1 inputs with one E8M0 scale per 128 elements,

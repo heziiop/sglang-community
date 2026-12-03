@@ -602,6 +602,10 @@ class MoEGate(nn.Module):
             )
         elif _use_aiter:
             logits = aiter_dsv3_router_gemm(hidden_states, self.weight)
+        elif _is_npu and envs.SGLANG_NPU_MOE_GATE_FP32_OUTPUT.get():
+            # Keep the operands in BF16/FP16 and avoid rounding logits to BF16/FP16
+            # before top-k routing. Requires torch_npu's mm.dtype implementation.
+            logits = torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
         elif not _is_cuda:
             logits = F.linear(hidden_states, self.weight, None)
         else:
