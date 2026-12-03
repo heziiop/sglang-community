@@ -101,6 +101,7 @@ def sgl_per_token_group_quant_8bit(
 
 
 __all__ = [
+    "npu_mxfp8_quantize_block128",
     "sgl_per_token_quant_fp8",
     "sgl_per_token_group_quant_8bit",
 ]
@@ -151,6 +152,25 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="quantization.npu_mxfp8_quantize_block128",
+        backend=KernelBackend.TORCH_NPU,
+        target="sglang.kernels.ops.quantization.npu_mxfp8:npu_mxfp8_quantize_block128",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
+    )
+)
+
+
+def npu_mxfp8_quantize_block128(
+    input: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Ascend 950 block-128 E4M3 quantization with block-32 E8M0 scale layout."""
+    return get_kernel(
+        "quantization.npu_mxfp8_quantize_block128", KernelBackend.TORCH_NPU
+    )(input)
+
 
 register_kernel(
     KernelSpec(

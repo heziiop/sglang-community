@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
+from sglang.kernels.ops.quantization import npu_mxfp8_quantize_block128
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_dispatch
@@ -271,6 +272,13 @@ class AscendRunnerCore(MoeRunnerCore):
         group_list_type = runner_input.group_list_type
 
         w13_kernel = self.config.layer.w13_kernel
+        input_scale = runner_input.hidden_states_scale
+        if (
+            envs.SGLANG_NPU_MOE_GMM1_MXFP8_BLOCK128.get()
+            and isinstance(w13_kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod))
+            and input_scale is None
+        ):
+            x, input_scale = npu_mxfp8_quantize_block128(x)
 
         if _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
@@ -280,7 +288,7 @@ class AscendRunnerCore(MoeRunnerCore):
                 quant_info,
                 x,
                 expert_tokens,
-                pertoken_scale=runner_input.hidden_states_scale,
+                pertoken_scale=input_scale,
                 group_list_type=group_list_type,
             )
         else:
@@ -289,7 +297,7 @@ class AscendRunnerCore(MoeRunnerCore):
                 quant_info,
                 x,
                 expert_tokens,
-                pertoken_scale=runner_input.hidden_states_scale,
+                pertoken_scale=input_scale,
                 output_dtype=original_dtype,
                 weight_prefix="w13",
                 group_list_type=group_list_type,
