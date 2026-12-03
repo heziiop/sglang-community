@@ -51,6 +51,7 @@ try:
         calculate_mla_kv_cache_dim,
     )
     from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_TOKEN_FP8,
         QUANT_MODE_TOKEN_INT8,
         configure_kv_cache_dtype,
         resolve_indexer_quant_mode,
@@ -160,6 +161,7 @@ def _build_pool(
     dcp_size=1,
     qk_rope_head_dim=QK_ROPE_HEAD_DIM,
     kv_cache_dim=PACKED_KV_CACHE_DIM,
+    pool_cls=NPUMLATokenToKVPool,
     **kwargs,
 ):
     capability = resolve_kv_capability(
@@ -170,8 +172,9 @@ def _build_pool(
         # The INT8 indexer recipe checks the memory config for HiCache.
         get_context().override_server_args(enable_hierarchical_cache=False),
         patch.object(memory_pool_npu, "get_parallel", return_value=parallel),
+        patch.object(memory_pool_npu, "is_npu_arch35", return_value=arch35),
     ):
-        return NPUMLATokenToKVPool(
+        return pool_cls(
             16,
             page_size=4,
             dtype=dtype,
@@ -249,6 +252,47 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         self.assertFalse(pool.indexer_kv_store_int8)
         self.assertEqual(pool.index_k_buffer.dtype, FP8)
         self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float32)
+
+    def test_fp8_indexer_keeps_mla_bf16_including_layer_split(self):
+        """Indexer quantization must not change the MLA or remote cache dtype."""
+        from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
+            LayerSplitNPUMLATokenToKVPool,
+        )
+
+        for split in (False, True):
+            with self.subTest(split=split):
+                kwargs = (
+                    {
+                        "pool_cls": LayerSplitNPUMLATokenToKVPool,
+                        "layer_shard_rank": 0,
+                        "layer_shard_size": 2,
+                    }
+                    if split
+                    else {}
+                )
+                pool = _build_pool(
+                    torch.bfloat16,
+                    indexer_quant_mode=QUANT_MODE_TOKEN_FP8,
+                    **kwargs,
+                )
+                self.assertFalse(pool.dsa_kv_cache_store_c8)
+                self.assertEqual(pool.k_buffer.dtype, torch.bfloat16)
+                self.assertEqual(pool.v_buffer.dtype, torch.bfloat16)
+                self.assertEqual(pool.k_buffer.shape[-1], KV_LORA_RANK)
+                self.assertEqual(pool.v_buffer.shape[-1], QK_ROPE_HEAD_DIM)
+                self.assertEqual(pool.index_k_buffer.dtype, FP8)
+                self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float32)
+                if split:
+                    self.assertEqual(pool.remote_index_k_buffer.dtype, FP8)
+                    self.assertEqual(
+                        pool.remote_index_k_scale_buffer.dtype, torch.float32
+                    )
+
+    def test_fp8_indexer_rejects_pre_arch35(self):
+        with self.assertRaisesRegex(ValueError, "A5.*arch35"):
+            _build_pool(
+                torch.bfloat16, arch35=False, indexer_quant_mode=QUANT_MODE_TOKEN_FP8
+            )
 
     def test_layer_ids_follow_each_entry_group(self):
         """Index K entries carry indexer_layer_ids (compact layout), unpacked
@@ -449,7 +493,9 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
             dsa_prefill_backend="ascend", dsa_decode_backend="ascend"
         )
         with (
-            get_context().override_server_args(page_size=4),
+            get_context().override_server_args(
+                page_size=4, indexer_kv_cache_dtype=indexer_kv_cache_dtype
+            ),
             patch.object(kv_cache_configurator, "_is_npu", True),
             patch.object(kv_cache_configurator, "_is_hip", False),
             patch.object(
@@ -554,6 +600,18 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         self.assertTrue(kwargs["kv_capability"].main_kv_packed)
         with self.assertRaisesRegex(ValueError, "non-FP8 main KV cache"):
             resolve_indexer_quant_mode("int8", FP8)
+
+    def test_bf16_main_kv_takes_the_fp8_indexer_recipe(self):
+        self._use_npu(arch35=True)
+        kwargs = self._build_kwargs(
+            torch.bfloat16,
+            is_dsa_model=True,
+            requested="bf16",
+            indexer_kv_cache_dtype="fp8",
+        )
+        self.assertEqual(kwargs["indexer_quant_mode"], QUANT_MODE_TOKEN_FP8)
+        self.assertFalse(kwargs["kv_capability"].main_kv_packed)
+        self.assertIsNone(kwargs["kv_cache_dim"])
 
     def test_packed_record_keeps_the_combined_kv_buffer(self):
         """DSA attention reads the record through forward_sparse from the K
@@ -690,7 +748,9 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             is_draft_worker=False,
         )
         with (
-            get_context().override_server_args(enable_hisparse=False),
+            get_context().override_server_args(
+                enable_hisparse=False, indexer_kv_cache_dtype=indexer_kv_cache_dtype
+            ),
             patch.object(pool_configurator, "_is_npu", True),
             patch.object(
                 pool_configurator, "get_dsa_index_head_dim", return_value=INDEX_HEAD_DIM
@@ -716,6 +776,8 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         # INT8 indexer recipe asks for INT8 index K plus one FP16 scale.
         for dtype, arch35, indexer_kv_cache_dtype, per_token in (
             (FP8, True, None, 132),
+            (FP8, True, "fp8", 132),
+            (torch.bfloat16, True, "fp8", 132),
             (torch.bfloat16, False, None, 256),
             (INT8, False, None, 256),
             (torch.bfloat16, False, "int8", 130),
@@ -786,6 +848,14 @@ class _MockedNpuOpsTestCase(CustomTestCase):
 
 
 class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
+    def test_fp8_indexer_keeps_the_bf16_sparse_attention_path(self):
+        """Quantizing indexer keys must not enable packed MLA writes or reads."""
+        pool = _build_pool(torch.bfloat16, indexer_quant_mode=QUANT_MODE_TOKEN_FP8)
+        _, quant_attn, bf16_attn = self._decode(pool)
+        quant_attn.assert_not_called()
+        self.torch_npu.npu_dynamic_quant.assert_not_called()
+        self.assertEqual(bf16_attn.call_args.kwargs["key"].dtype, torch.bfloat16)
+
     def test_decode_writes_and_reads_the_packed_record(self):
         """Sparse attention reads the record by the pool's packed flag, not the
         FP8 dtype: INT8 on A2 and FP8 on arch35."""
@@ -910,7 +980,14 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         )
         bf16 = torch.bfloat16
         quant_attn = MagicMock(name="npu_kv_quant_sparse_flash_attention")
-        bf16_attn = MagicMock(name="npu_sparse_flash_attention")
+        bf16_attn = MagicMock(
+            name="npu_sparse_flash_attention",
+            return_value=(
+                torch.zeros(tokens, heads, KV_LORA_RANK, dtype=bf16),
+                None,
+                None,
+            ),
+        )
         with (
             patch.multiple(
                 "sglang.srt.hardware_backend.npu.attention.ascend_backend.torch_npu",
@@ -1041,6 +1118,27 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
         read = npu_ops.npu_quant_lightning_indexer.call_args.kwargs
         self.assertEqual(read["key"].dtype, INT8)
         self.assertEqual(read["key_dequant_scale"].dtype, torch.float16)
+
+    def test_fp8_indexer_quantizes_queries_and_keys_beside_bf16_mla(self):
+        """BF16 MLA must still select the quantized indexer when it has scales."""
+        pool = _build_pool(torch.bfloat16, indexer_quant_mode=QUANT_MODE_TOKEN_FP8)
+        npu_ops = MagicMock(name="torch.ops.npu")
+        with patch.object(torch.ops, "npu", npu_ops, create=True):
+            self._run_indexer(pool)
+        self.torch_npu.npu_lightning_indexer.assert_not_called()
+        written = [
+            call.args[2]
+            for call in self.torch_npu.npu_scatter_nd_update_.call_args_list
+        ]
+        self.assertEqual(
+            sorted(str(w.dtype) for w in written),
+            sorted([str(FP8), str(torch.float32)]),
+        )
+        read = npu_ops.npu_quant_lightning_indexer.call_args.kwargs
+        self.assertEqual(read["query"].dtype, FP8)
+        self.assertEqual(read["key"].dtype, FP8)
+        self.assertEqual(read["query_dequant_scale"].dtype, torch.float32)
+        self.assertEqual(read["key_dequant_scale"].dtype, torch.float32)
 
 
 if __name__ == "__main__":

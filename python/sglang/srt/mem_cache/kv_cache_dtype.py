@@ -30,9 +30,12 @@ TORCH_DTYPE_TO_KV_CACHE_STR = {
 # runs the v1 npu_quant_lightning_indexer op, where the quantization is
 # implied by the INT8 key dtype (its quant_mode args stay 0).
 QUANT_MODE_TOKEN_INT8 = 0
+# Recipe identifiers, not the CANN operator's query/key_quant_mode values.
+QUANT_MODE_TOKEN_FP8 = 1
 
 _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE = {
     "int8": QUANT_MODE_TOKEN_INT8,
+    "fp8": QUANT_MODE_TOKEN_FP8,
 }
 
 
@@ -172,9 +175,10 @@ def resolve_indexer_quant_mode(
     None leaves the quantized indexer at its default: an FP8 main KV cache
     keeps the existing FP8 indexer (the DSA FP8 packed store), any other
     main dtype leaves the quantized indexer disabled (the DSA indexer then
-    runs the legacy bf16 npu_lightning_indexer path). The INT8 recipe only
-    exists on top of a non-FP8 main KV cache; the FP8 main cache already
-    stores the indexer cache quantized.
+    runs the legacy bf16 npu_lightning_indexer path). Explicit FP8 selects
+    FP8 keys with FP32 scales independently of the main cache on Ascend A5.
+    The INT8 recipe only exists on top of a non-FP8 main KV cache; the FP8
+    main cache already stores the indexer cache quantized.
     """
     if indexer_kv_cache_dtype is None:
         return None
@@ -183,7 +187,10 @@ def resolve_indexer_quant_mode(
         raise ValueError(
             f"Unsupported indexer_kv_cache_dtype: {indexer_kv_cache_dtype}."
         )
-    if main_kv_cache_dtype == torch.float8_e4m3fn:
+    if (
+        quant_mode == QUANT_MODE_TOKEN_INT8
+        and main_kv_cache_dtype == torch.float8_e4m3fn
+    ):
         raise ValueError(
             f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} requires a "
             "non-FP8 main KV cache (--kv-cache-dtype auto, bf16 or int8), "

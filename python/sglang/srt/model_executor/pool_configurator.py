@@ -756,16 +756,21 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_npu_kv_capability,
             )
             from sglang.srt.mem_cache.kv_cache_dtype import (
+                QUANT_MODE_TOKEN_FP8,
                 QUANT_MODE_TOKEN_INT8,
                 resolve_indexer_quant_mode,
             )
 
             dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
-            # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
-            if dtype != torch.float8_e4m3fn:
-                indexer_quant_mode = resolve_indexer_quant_mode(
-                    kvc.server_args.indexer_kv_cache_dtype, dtype
-                )
+            indexer_quant_mode = resolve_indexer_quant_mode(
+                get_model().indexer_kv_cache_dtype, dtype
+            )
+            # GPU sizing above assumes FP8 keys plus one FP32 scale per token.
+            # An explicit FP8 indexer uses that layout even beside BF16 MLA KV.
+            if (
+                dtype != torch.float8_e4m3fn
+                and indexer_quant_mode != QUANT_MODE_TOKEN_FP8
+            ):
                 if indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
                     if get_dsa_index_kpool(kvc.model_config.hf_config) > 1:
                         raise ValueError(

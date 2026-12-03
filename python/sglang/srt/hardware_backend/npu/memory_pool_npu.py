@@ -12,7 +12,10 @@ from sglang.srt.hardware_backend.npu.kv_capability import (
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.dcp.layout import localize_dcp_indices
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_TOKEN_FP8,
+    QUANT_MODE_TOKEN_INT8,
+)
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKOnlyPool,
     MHATokenToKVPool,
@@ -853,14 +856,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.kv_cache_dim = kv_cache_dim if self.dsa_kv_cache_store_c8 else kv_lora_rank
         self.kr_cache_dim = 0 if self.dsa_kv_cache_store_c8 else qk_rope_head_dim
 
-        # --indexer-kv-cache-dtype=int8 opts into the INT8 indexer K cache
-        if (
-            indexer_quant_mode == QUANT_MODE_TOKEN_INT8
-            and get_memory().enable_hierarchical_cache
-        ):
+        # Explicit recipes quantize only the indexer, independently of MLA KV.
+        if indexer_quant_mode is not None and get_memory().enable_hierarchical_cache:
             raise ValueError(
-                "--indexer-kv-cache-dtype=int8 is not supported with "
+                "--indexer-kv-cache-dtype is not supported with "
                 "--enable-hierarchical-cache"
+            )
+        indexer_kv_store_fp8 = indexer_quant_mode == QUANT_MODE_TOKEN_FP8
+        if indexer_kv_store_fp8 and not is_npu_arch35():
+            raise ValueError(
+                "--indexer-kv-cache-dtype=fp8 requires an Ascend A5 (arch35) NPU."
             )
         # The recipe applies wherever the main KV does not already quantize the
         # indexer: the arch35 FP8 record does, the INT8 record does not.
@@ -869,10 +874,15 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             and index_head_dim is not None
             and not (kv_capability is not None and kv_capability.indexer_quant)
         )
-        self.indexer_quant = self.indexer_kv_store_int8 or (
-            kv_capability is not None and kv_capability.indexer_quant
+        self.indexer_quant = (
+            indexer_kv_store_fp8
+            or self.indexer_kv_store_int8
+            or (kv_capability is not None and kv_capability.indexer_quant)
         )
-        if self.indexer_kv_store_int8:
+        if indexer_kv_store_fp8:
+            self.index_k_store_dtype = torch.float8_e4m3fn
+            self.index_k_scale_dtype = torch.float32
+        elif self.indexer_kv_store_int8:
             self.index_k_store_dtype = torch.int8
             self.index_k_scale_dtype = torch.float16
         else:

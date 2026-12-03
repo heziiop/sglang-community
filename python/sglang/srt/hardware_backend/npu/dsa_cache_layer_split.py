@@ -156,17 +156,17 @@ class LayerSplitNPUMLATokenToKVPool(NPUMLATokenToKVPool):
                         1,
                         self.index_head_dim,
                     ),
-                    dtype=self.store_dtype,
+                    dtype=self.index_k_store_dtype,
                     device=self.device,
                 )
-                if self.dsa_kv_cache_store_c8 and self.num_indexer_layers > 0:
+                if self.indexer_quant and self.num_indexer_layers > 0:
                     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
                         create_npu_hadamard_128,
                     )
 
                     self.index_k_scale_buffer = torch.zeros(
                         (*self.index_k_buffer.shape[:-2], 1),
-                        dtype=torch.float32,
+                        dtype=self.index_k_scale_dtype,
                         device=self.device,
                     )
                     self.indexer_hadamard_128 = create_npu_hadamard_128(
@@ -213,13 +213,13 @@ class LayerSplitNPUMLATokenToKVPool(NPUMLATokenToKVPool):
             if self.index_head_dim is not None:
                 self.remote_index_k_buffer = torch.empty(
                     (index_pages, self.index_page_size, 1, self.index_head_dim),
-                    dtype=self.store_dtype,
+                    dtype=self.index_k_store_dtype,
                     device=self.device,
                 )
                 if self.index_k_scale_buffer is not None:
                     self.remote_index_k_scale_buffer = torch.empty(
                         (index_pages, self.index_page_size, 1),
-                        dtype=torch.float32,
+                        dtype=self.index_k_scale_dtype,
                         device=self.device,
                     )
 

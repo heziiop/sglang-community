@@ -24,6 +24,14 @@ SGLang supports the following quantized KV cache formats:
 - **E5M2** (5 exponent bits, 2 mantissa bits): Larger dynamic range (±57344.0), lower precision
 - **E4M3** (4 exponent bits, 3 mantissa bits): Higher precision, smaller dynamic range (±240.0)
 
+On Ascend A5 (arch35), DSA models such as DeepSeek-V3.2 can keep the MLA
+KV cache in BF16 while storing indexer keys in FP8 E4M3 with one FP32 scale
+per token. Add `--kv-cache-dtype bf16 --indexer-kv-cache-dtype fp8` to your
+launch command. For a 128-dimensional indexer, this uses 132 bytes per token
+per indexer layer instead of 256 bytes in BF16. The explicit indexer recipe
+does not support HiCache. Omitting `--indexer-kv-cache-dtype` keeps the default:
+BF16 indexer keys with BF16 MLA KV, or FP8 indexer keys with FP8 MLA KV.
+
 ### FP4 Format
 
 <Warning>

@@ -256,12 +256,14 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 "Quantization recipe for the DSA lightning-indexer KV cache "
-                "(Ascend NPU only). None disables the quantized indexer cache "
-                'and keeps the default indexer behavior. "int8" stores the '
+                "(Ascend NPU only). None keeps the default indexer behavior. "
+                '"fp8" stores indexer keys in FP8 with FP32 scales on Ascend '
+                "A5 (arch35), independently of the main MLA KV cache dtype. "
+                '"int8" stores the '
                 "indexer keys in INT8 with FP16 scales to speed up the "
                 "lightning indexer."
             ),
-            choices=["int8"],
+            choices=["int8", "fp8"],
         ),
     ] = None
     qsa_indexer_dtype: A[

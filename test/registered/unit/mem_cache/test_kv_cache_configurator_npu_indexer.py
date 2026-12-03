@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
 )
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_TOKEN_FP8,
     QUANT_MODE_TOKEN_INT8,
     resolve_indexer_quant_mode,
 )
@@ -45,6 +46,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
         pool = object()
 
         with (
+            get_context().override_server_args(indexer_kv_cache_dtype="int8"),
             patch.object(
                 kcc,
                 "get_parallel",
@@ -105,6 +107,7 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
             (None, torch.bfloat16, 1, 256),
             (None, torch.bfloat16, 4, 64),
             ("int8", torch.bfloat16, 1, 130),
+            ("fp8", torch.bfloat16, 1, 132),
             (None, torch.float8_e4m3fn, 1, 132),
         ]
         for indexer_dtype, kv_dtype, kpool, expected in cases:
@@ -128,6 +131,9 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
                     is_draft_worker=False,
                 )
                 with (
+                    get_context().override_server_args(
+                        indexer_kv_cache_dtype=indexer_dtype
+                    ),
                     patch.object(pc, "_is_npu", True),
                     patch.object(
                         pc,
@@ -178,25 +184,29 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
                 indexer_quant_mode=indexer_quant_mode,
             )
 
-    def test_int8_mode_rejects_hierarchical_cache_in_server_args(self):
+    def test_explicit_recipes_reject_hierarchical_cache_in_server_args(self):
         from sglang.srt.arg_groups import kv_cache_hook
 
-        cfg = SimpleNamespace(
-            indexer_kv_cache_dtype="int8", enable_hierarchical_cache=True
-        )
-        with (
-            patch.object(kv_cache_hook, "resolving_view", return_value=cfg),
-            self.assertRaisesRegex(ValueError, "enable-hierarchical-cache"),
-        ):
-            kv_cache_hook.handle_indexer_kv_cache_compatibility(object())
-
-    def test_int8_mode_rejects_hierarchical_cache_in_pool(self):
-        with self.assertRaisesRegex(ValueError, "enable-hierarchical-cache"):
-            self._build_pool(
-                torch.bfloat16,
-                indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
-                hierarchical=True,
+        for recipe in ("int8", "fp8"):
+            cfg = SimpleNamespace(
+                indexer_kv_cache_dtype=recipe, enable_hierarchical_cache=True
             )
+            with (
+                self.subTest(recipe=recipe),
+                patch.object(kv_cache_hook, "resolving_view", return_value=cfg),
+                self.assertRaisesRegex(ValueError, "enable-hierarchical-cache"),
+            ):
+                kv_cache_hook.handle_indexer_kv_cache_compatibility(object())
+
+    def test_explicit_recipes_reject_hierarchical_cache_in_pool(self):
+        for mode in (QUANT_MODE_TOKEN_INT8, QUANT_MODE_TOKEN_FP8):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "enable-hierarchical-cache"),
+            ):
+                self._build_pool(
+                    torch.bfloat16, indexer_quant_mode=mode, hierarchical=True
+                )
 
     def test_int8_mode_swaps_only_the_bf16_indexer_cache(self):
         fp8_kv_cache_dim = 512 + 512 // 128 * 4 + 64 * 2
@@ -237,6 +247,12 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
         self.assertIsNone(resolve_indexer_quant_mode(None, torch.float8_e4m3fn))
         self.assertEqual(
             resolve_indexer_quant_mode("int8", torch.bfloat16), QUANT_MODE_TOKEN_INT8
+        )
+        self.assertEqual(
+            resolve_indexer_quant_mode("fp8", torch.bfloat16), QUANT_MODE_TOKEN_FP8
+        )
+        self.assertEqual(
+            resolve_indexer_quant_mode("fp8", torch.float8_e4m3fn), QUANT_MODE_TOKEN_FP8
         )
         with self.assertRaises(ValueError):
             resolve_indexer_quant_mode("int8", torch.float8_e4m3fn)
