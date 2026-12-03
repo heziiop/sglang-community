@@ -327,6 +327,12 @@ class DeepseekV2WeightLoaderMixin:
         pending_halves = self._get_pending_weight_halves()
         pending_qkv_a_proj = pending_halves.qkv_a_proj
         pending_indexer_wk = pending_halves.indexer_wk_weights_proj
+        is_npu_mxfp8_checkpoint = (
+            _is_npu
+            and self.quant_config is not None
+            and self.quant_config.get_name() == "mxfp8"
+            and self.quant_config.is_checkpoint_fp8_serialized
+        )
 
         if self.num_fused_shared_experts > 0:
             assert self.num_fused_shared_experts == 1
@@ -424,6 +430,22 @@ class DeepseekV2WeightLoaderMixin:
                     name.rsplit(".indexer.", 1)[0] not in indexer_present_prefixes
                 ):
                     continue
+
+                if is_npu_mxfp8_checkpoint:
+                    module_name, _, param_name = name.rpartition(".")
+                    if module_name.endswith(
+                        (".mlp.gate", ".indexer.weights_proj")
+                    ) and (
+                        param_name in ("weight_scale", "weight_scale_inv")
+                        or (
+                            param_name == "weight"
+                            and loaded_weight.dtype == torch.float8_e4m3fn
+                        )
+                    ):
+                        raise ValueError(
+                            f"Ascend MXFP8 requires unquantized weights for {module_name}, "
+                            f"but the checkpoint contains {name}."
+                        )
 
                 # CUDA fuses wk + weights_proj into one bf16 wk_weights_proj; the
                 # helper returns True once it has consumed the shard.
@@ -686,6 +708,11 @@ class DeepseekV2WeightLoaderMixin:
             is_nextn: Whether processing NextN weights
             weight_names: Optional list of loaded weight names to determine which layers to process
         """
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                NPUMXFP8LinearMethod,
+            )
+
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
         else:
@@ -709,7 +736,17 @@ class DeepseekV2WeightLoaderMixin:
             if not hasattr(self_attn, "kv_b_proj"):
                 continue
 
-            if hasattr(self_attn.kv_b_proj, "qweight"):
+            kv_b_proj = self_attn.kv_b_proj
+            method = getattr(kv_b_proj, "quant_method", None)
+            if (
+                _is_npu
+                and isinstance(method, NPUMXFP8LinearMethod)
+                and method.is_serialized
+            ):
+                # MLA consumes dense BMM weights. Read the checkpoint layout
+                # before the linear method packs it for MXFP8 matmul.
+                w = method.dequantize_checkpoint_weight(kv_b_proj, torch.bfloat16)
+            elif hasattr(kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
                 awq_dequantize_f = awq_dequantize_func()
                 if awq_dequantize_f is not None:

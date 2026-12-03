@@ -5,7 +5,11 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
-from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
+from sglang.srt.hardware_backend.npu.utils import (
+    NPUACLFormat,
+    is_npu_arch35,
+    npu_format_cast,
+)
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
 
@@ -18,10 +22,14 @@ from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float8_e8m0fnu_dtype,
 )
 from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
+    MXFP8_INVALID_SCALE,
     cache_linear_bias_fp32,
     create_unquantized_linear_weight,
+    dequantize_mxfp8_checkpoint_weight,
     get_linear_bias_fp32,
+    mxfp8_checkpoint_weight_loader,
     prepare_w8a8_int8_linear_weights,
+    validate_mxfp8_checkpoint_scale,
 )
 
 logger = logging.getLogger(__name__)
@@ -170,13 +178,20 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
 class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     """NPU MXFP8 linear method for LLM (SRT) models.
 
-    Shared kernel for both the online config path (``--quantization mxfp8``) and
-    the offline ModelSlimMXFP8Scheme (which delegates to this as ``self.kernel``).
+    Shared kernel for online quantization, serialized MXFP8 checkpoints, and
+    ModelSlimMXFP8Scheme (which delegates to this as ``self.kernel``).
     process_weights_after_loading branches on weight dtype: FP16/BF16 weights are
     quantised to MXFP8 at load time (online); pre-quantised float8_e4m3fn weights
     are only re-laid-out (offline). Inference: dynamic MXFP8 activation quant +
     MXFP8 matmul (block_size=32).
     """
+
+    def __init__(self, quant_config=None, prefix: str = ""):
+        super().__init__(quant_config)
+        self.prefix = prefix
+        self.is_serialized = getattr(
+            quant_config, "is_checkpoint_fp8_serialized", False
+        )
 
     def create_weights(
         self,
@@ -186,8 +201,66 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         input_size: int,
         output_size: int,
         params_dtype: torch.dtype,
+        skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
+        if self.is_serialized:
+            if not is_npu_arch35():
+                raise ValueError("Serialized MXFP8 weights require Ascend 950.")
+            if (
+                input_size != input_size_per_partition
+                and input_size_per_partition % MXFP8_BLOCK_SIZE
+            ):
+                raise ValueError(
+                    f"MXFP8 layer {self.prefix} requires TP-local input size "
+                    f"divisible by {MXFP8_BLOCK_SIZE}, got {input_size_per_partition}."
+                )
+            from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+            weight_loader = extra_weight_attrs.get("weight_loader")
+            checkpoint_input_size = (
+                input_size_per_partition
+                if getattr(layer, "use_presharded_weights", False)
+                else input_size
+            )
+            checkpoint_groups = (
+                checkpoint_input_size + MXFP8_BLOCK_SIZE - 1
+            ) // MXFP8_BLOCK_SIZE
+
+            def load_shard(param, loaded_weight, *args, **kwargs):
+                # Reject truncated scale columns before the generic loader can
+                # zero-pad them as it does for padded weight partitions.
+                if param.dtype == torch.uint8 and (
+                    loaded_weight.ndim != 2
+                    or loaded_weight.shape[-1] != checkpoint_groups
+                ):
+                    raise ValueError(
+                        f"Invalid MXFP8 scale shape for {self.prefix}.weight_scale_inv: "
+                        f"expected a matrix with {checkpoint_groups} scale columns, "
+                        f"got {tuple(loaded_weight.shape)}."
+                    )
+                return weight_loader(param, loaded_weight, *args, **kwargs)
+
+            Fp8LinearMethod.create_fp8_weight_(
+                layer,
+                block_quant=True,
+                quant_config=self.quant_config,
+                use_mxfp8=True,
+                output_size_per_partition=sum(output_partition_sizes),
+                input_size_per_partition=input_size_per_partition,
+                output_partition_sizes=output_partition_sizes,
+                input_size=input_size,
+                output_size=output_size,
+                params_dtype=params_dtype,
+                weight_loader=mxfp8_checkpoint_weight_loader(
+                    load_shard if weight_loader is not None else None, self.prefix
+                ),
+                is_checkpoint_fp8_serialized=True,
+                skip_block_quant_check=skip_block_quant_check,
+            )
+            layer.weight_scale_inv.data.fill_(MXFP8_INVALID_SCALE)
+            return
+
         create_unquantized_linear_weight(
             layer,
             input_size_per_partition,
@@ -196,27 +269,52 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             **extra_weight_attrs,
         )
 
+    def _checkpoint_scale(self, layer: torch.nn.Module) -> torch.Tensor:
+        scale = layer.weight_scale_inv.data
+        rows, cols = layer.weight.shape
+        expected = (rows, (cols + MXFP8_BLOCK_SIZE - 1) // MXFP8_BLOCK_SIZE)
+        name = f"{self.prefix}.weight_scale_inv"
+        if scale.shape != expected:
+            raise ValueError(
+                f"Invalid MXFP8 scale shape for {name}: "
+                f"expected {expected}, got {tuple(scale.shape)}."
+            )
+        validate_mxfp8_checkpoint_scale(scale, name)
+        return scale
+
+    def dequantize_checkpoint_weight(
+        self, layer: torch.nn.Module, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        return dequantize_mxfp8_checkpoint_weight(
+            layer.weight.data, self._checkpoint_scale(layer), out_dtype
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: weight is already MXFP8-quantised and
-            # layer.weight_scale holds one uint8 scale per 32 input elements.
+            # ModelSlim and native MXFP8 checkpoints use different scale names.
+            scale_param = (
+                layer.weight_scale_inv if self.is_serialized else layer.weight_scale
+            )
+            if scale_param.ndim == 3:
+                return
             # Pair the scales for the NPU kernel, padding an odd final count
             # (e.g. K=4304 -> 135 scales -> 136 -> 68 pairs).
-            n_dim, k_dim = layer.weight_scale.data.shape
-            scale_data = layer.weight_scale.data
+            scale_data = (
+                self._checkpoint_scale(layer)
+                if self.is_serialized
+                else scale_param.data
+            )
+            n_dim, k_dim = scale_data.shape
             if k_dim % 2 != 0:
                 scale_data = F.pad(scale_data, (0, 1), mode="constant", value=0)
                 k_dim += 1
             scale = scale_data.reshape(n_dim, k_dim // 2, 2)
-            layer.weight = Parameter(weight.transpose(0, 1), requires_grad=False)
-            layer.weight_scale_inv = Parameter(
-                scale.transpose(0, 1), requires_grad=False
-            )
-            # weight_scale is now folded into weight_scale_inv (which keeps the
-            # underlying storage alive via its view); drop the stale parameter so
-            # it doesn't linger in named_parameters() / state_dict().
-            del layer.weight_scale
+            layer.weight.data = weight.transpose(0, 1)
+            scale_param.data = scale.transpose(0, 1)
+            if not self.is_serialized:
+                layer.weight_scale_inv = scale_param
+                del layer.weight_scale
         else:
             # Online path: quantise FP16/BF16 weights to MXFP8 at load time.
             if weight.dtype not in (torch.float16, torch.bfloat16):
@@ -249,6 +347,17 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
 
         # Cache FP32 bias once to avoid a per-forward dtype conversion + alloc.
         cache_linear_bias_fp32(layer)
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if not self.is_serialized:
+            return
+        scales = layer.weight_scale_inv
+        if scales.ndim == 3:
+            layer.weight.data = layer.weight.data.transpose(0, 1)
+            num_groups = (
+                layer.weight.shape[1] + MXFP8_BLOCK_SIZE - 1
+            ) // MXFP8_BLOCK_SIZE
+            scales.data = scales.data.transpose(0, 1).flatten(1)[:, :num_groups]
 
     def apply(
         self,

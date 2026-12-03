@@ -1116,17 +1116,19 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         return torch.ops.npu.npu_dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
 
     def process_weights_after_loading(
-        self, layer: torch.nn.Module, weight_prefix: str
+        self, layer: torch.nn.Module, weight_prefix: str, *, scale_suffix="weight_scale"
     ) -> None:
         self._validate_weight_prefix(layer, weight_prefix)
 
-        weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight").data
+        weight_param = getattr(layer, f"{weight_prefix}_weight")
+        scale_name = f"{weight_prefix}_{scale_suffix}"
+        scale_param = getattr(layer, scale_name, None)
+        weight = weight_param.data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: the checkpoint already holds e4m3 weights
-            # and {prefix}_weight_scale holds uint8 block scales [E, N, K//32].
-            # Only re-layout: split the flat scale axis into pairs to match what
-            # npu_dynamic_mx_quant produces online.
-            scale: torch.Tensor = getattr(layer, f"{weight_prefix}_weight_scale").data
+            # Serialized scales [E, N, K//32] are paired without requantizing.
+            scale = scale_param.data
+            if scale.ndim == 4:
+                return
             scale = scale.reshape(scale.shape[0], -1, scale.shape[-1] // 2, 2)
         else:
             weight, scale = self._quantize_weight_online(weight, weight_prefix)
@@ -1152,16 +1154,12 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # measures slower on the same probe: making both sides contiguous costs
         # 6.2% on decode. This matches NPUMXFP8LinearMethod and msmodelslim's
         # offline layout.
-        setattr(
-            layer,
-            f"{weight_prefix}_weight",
-            Parameter(weight.transpose(1, 2), requires_grad=False),
-        )
-        setattr(
-            layer,
-            f"{weight_prefix}_weight_scale",
-            Parameter(scale.transpose(1, 2), requires_grad=False),
-        )
+        weight_param.data = weight.transpose(1, 2)
+        scale = scale.transpose(1, 2)
+        if scale_param is None:
+            setattr(layer, scale_name, Parameter(scale, requires_grad=False))
+        else:
+            scale_param.data = scale
 
         if weight_prefix == "w13":
             from sglang.srt.layers.moe import get_moe_a2a_backend

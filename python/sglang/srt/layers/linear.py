@@ -141,6 +141,7 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "AWQLinearMethod",
     "GPTQMarlinLinearMethod",
     "Fp8LinearMethod",
+    "NPUMXFP8LinearMethod",
     "BlockInt8LinearMethod",
     "GPTQLinearMethod",
     "ModelOptFp8LinearMethod",

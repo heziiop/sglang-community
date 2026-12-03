@@ -339,7 +339,11 @@ class Fp8Config(QuantizationConfig):
         quant_method = cls.get_from_keys(config, ["quant_method"])
         use_mxfp8 = "mxfp8" in quant_method
         is_checkpoint_fp8_serialized = ("fp8" in quant_method) or use_mxfp8
-        activation_scheme = cls.get_from_keys(config, ["activation_scheme"])
+        activation_scheme = (
+            config.get("activation_scheme", "dynamic")
+            if use_mxfp8
+            else cls.get_from_keys(config, ["activation_scheme"])
+        )
         packed_modules_mapping = (
             cls.get_from_keys_or(config, ["packed_modules_mapping"], {}) or {}
         )
@@ -395,7 +399,7 @@ class Fp8Config(QuantizationConfig):
                     NPUMXFP8LinearMethod,
                 )
 
-                return NPUMXFP8LinearMethod(self)
+                return NPUMXFP8LinearMethod(self, prefix=prefix)
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -404,6 +408,12 @@ class Fp8Config(QuantizationConfig):
                 return UnquantizedFusedMoEMethod(layer.use_flashinfer_trtllm_moe)
 
             if is_npu() and self.use_mxfp8:
+                if self.is_checkpoint_fp8_serialized:
+                    from sglang.srt.hardware_backend.npu.quantization.mxfp8_moe import (
+                        NPUMXFP8FusedMoEMethod,
+                    )
+
+                    return NPUMXFP8FusedMoEMethod(self, prefix=prefix)
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
                 )

@@ -3,6 +3,7 @@
 from typing import List, Optional
 
 import torch
+import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
@@ -12,6 +13,58 @@ from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
 from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 
 _NPU_ARCH35_MXFP8_BLOCK_SIZE = 32
+MXFP8_INVALID_SCALE = 255  # UE8M0 NaN encoding, never a valid weight scale.
+
+
+def mxfp8_checkpoint_weight_loader(weight_loader, prefix: str):
+    """Preserve E4M3 payloads and UE8M0 bytes before invoking the shard loader."""
+    if weight_loader is None:
+        return None
+
+    def load(param, loaded_weight, *args, **kwargs):
+        if param.dtype == torch.uint8 and loaded_weight.dtype == torch.float8_e8m0fnu:
+            loaded_weight = loaded_weight.view(torch.uint8)
+        if loaded_weight.dtype != param.dtype:
+            raise ValueError(
+                f"Invalid MXFP8 checkpoint dtype for {prefix}: "
+                f"expected {param.dtype}, got {loaded_weight.dtype}."
+            )
+        return weight_loader(param, loaded_weight, *args, **kwargs)
+
+    return load
+
+
+def validate_mxfp8_checkpoint_scale(scale: torch.Tensor, name: str) -> None:
+    if (scale == MXFP8_INVALID_SCALE).any().item():
+        raise ValueError(
+            f"Missing or invalid MXFP8 checkpoint scale in {name} (UE8M0 0xff)."
+        )
+
+
+def dequantize_mxfp8_checkpoint_weight(
+    weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Materialize a dense MLA weight from checkpoint-layout E4M3 and UE8M0."""
+    rows, cols = weight.shape
+    group_size = _NPU_ARCH35_MXFP8_BLOCK_SIZE
+    groups = (cols + group_size - 1) // group_size
+    output = torch.empty_like(weight, dtype=out_dtype)
+    # Decode in row chunks so the temporary FP32 tensors stay small.
+    for start in range(0, rows, 1024):
+        stop = min(start + 1024, rows)
+        payload = _dequant_e4m3fn_to_float32(weight[start:stop])
+        if cols % group_size:
+            payload = F.pad(payload, (0, groups * group_size - cols))
+        exponent = scale[start:stop].to(torch.float32) - 127
+        values = payload.reshape(stop - start, groups, group_size)
+        # Split the exponent so both factors are normal FP32 numbers, even
+        # for UE8M0 byte zero on devices that flush FP32 subnormals.
+        half_exponent = torch.floor(exponent * 0.5)
+        values = (values * torch.exp2(half_exponent).unsqueeze(-1)) * torch.exp2(
+            exponent - half_exponent
+        ).unsqueeze(-1)
+        output[start:stop].copy_(values.flatten(1)[:, :cols].to(out_dtype))
+    return output
 
 
 def create_unquantized_linear_weight(
