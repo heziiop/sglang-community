@@ -12,6 +12,7 @@ from typing import Any, NamedTuple, Optional
 import torch
 import torch.distributed as dist
 
+from sglang.kernels.ops.quantization import npu_mxfp8_quantize_block128
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
@@ -614,9 +615,14 @@ class AscendOpsDispatcher(BaseDispatcher):
         scales = None
         if quant_mode == MXFP8_QUANT_MODE:
             if hidden_states.shape[0] > 0:
-                hidden_states, scales = torch_npu.npu_dynamic_mx_quant(
-                    hidden_states, dst_type=torch.float8_e4m3fn
-                )
+                if envs.SGLANG_NPU_MOE_GMM1_MXFP8_BLOCK128.get():
+                    # Expand block-128 scales before transport so routing and
+                    # GMM1 can reuse the existing block-32 MX scale layout.
+                    hidden_states, scales = npu_mxfp8_quantize_block128(hidden_states)
+                else:
+                    hidden_states, scales = torch_npu.npu_dynamic_mx_quant(
+                        hidden_states, dst_type=torch.float8_e4m3fn
+                    )
                 scales = normalize_mxfp_scale(scales).view(torch.uint8)
             else:
                 hidden_states = hidden_states.new_empty(
