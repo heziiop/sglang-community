@@ -152,10 +152,10 @@ class TestNPUMXFP8Checkpoint(CustomTestCase):
 
     def test_mla_splits_bf16_weights_before_mxfp8_linear_relayout(self):
         proj = ReplicatedLinear(
-            64, 8, bias=False, quant_config=self.config, prefix="self_attn.kv_b_proj"
+            96, 8, bias=False, quant_config=self.config, prefix="self_attn.kv_b_proj"
         )
-        weight = ((torch.arange(512).reshape(8, 64) % 31) - 15).to(torch.float8_e4m3fn)
-        scale = torch.arange(120, 136, dtype=torch.uint8).reshape(8, 2)
+        weight = ((torch.arange(768).reshape(8, 96) % 31) - 15).to(torch.float8_e4m3fn)
+        scale = torch.arange(116, 140, dtype=torch.uint8).reshape(8, 3)
         scale[0, 0] = 0  # A valid UE8M0 scale, not a missing group.
         proj.weight.weight_loader(proj.weight, weight)
         attn = SimpleNamespace(
@@ -175,7 +175,7 @@ class TestNPUMXFP8Checkpoint(CustomTestCase):
             ):
                 DeepseekV2WeightLoaderMixin.post_load_weights(model)
             with self.assertRaisesRegex(
-                ValueError, "expected a matrix with 2 scale columns"
+                ValueError, "expected a matrix with 3 scale columns"
             ):
                 proj.weight_scale_inv.weight_loader(proj.weight_scale_inv, scale[:, :1])
             proj.weight_scale_inv.weight_loader(
@@ -187,7 +187,7 @@ class TestNPUMXFP8Checkpoint(CustomTestCase):
             weight.float()
             * torch.exp2(scale.float() - 127).repeat_interleave(32, dim=1)
         ).bfloat16()
-        dense = dense.reshape(2, 4, 64)
+        dense = dense.reshape(2, 4, 96)
         torch.testing.assert_close(attn.w_kc, dense[:, :3], rtol=0, atol=0)
         torch.testing.assert_close(
             attn.w_vc, dense[:, 3:].transpose(1, 2), rtol=0, atol=0
@@ -196,7 +196,30 @@ class TestNPUMXFP8Checkpoint(CustomTestCase):
         torch.testing.assert_close(
             proj.weight.T.view(torch.uint8), weight.view(torch.uint8)
         )
-        torch.testing.assert_close(proj.weight_scale_inv[0], scale)
+        packed_scale = torch.nn.functional.pad(scale, (0, 1)).reshape(8, 2, 2)
+        torch.testing.assert_close(proj.weight_scale_inv, packed_scale.transpose(0, 1))
+
+        # A later MLA post-load can see weights already laid out for NPU matmul.
+        weight_ptr = proj.weight.data_ptr()
+        scale_ptr = proj.weight_scale_inv.data_ptr()
+        with patch(
+            "sglang.srt.models.deepseek_common.deepseek_weight_loader._is_npu", True
+        ):
+            attn.w_kc = None
+            attn.w_vc = None
+            DeepseekV2WeightLoaderMixin.post_load_weights(model)
+            DeepseekV2WeightLoaderMixin.post_load_weights(model)
+
+        torch.testing.assert_close(attn.w_kc, dense[:, :3], rtol=0, atol=0)
+        torch.testing.assert_close(
+            attn.w_vc, dense[:, 3:].transpose(1, 2), rtol=0, atol=0
+        )
+        self.assertEqual(proj.weight.data_ptr(), weight_ptr)
+        self.assertEqual(proj.weight_scale_inv.data_ptr(), scale_ptr)
+        torch.testing.assert_close(
+            proj.weight.T.view(torch.uint8), weight.view(torch.uint8)
+        )
+        torch.testing.assert_close(proj.weight_scale_inv, packed_scale.transpose(0, 1))
 
     def test_unaligned_row_tp_is_rejected_even_if_generic_check_is_skipped(self):
         with (

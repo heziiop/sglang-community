@@ -269,9 +269,10 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             **extra_weight_attrs,
         )
 
-    def _checkpoint_scale(self, layer: torch.nn.Module) -> torch.Tensor:
-        scale = layer.weight_scale_inv.data
-        rows, cols = layer.weight.shape
+    def _checkpoint_scale(
+        self, weight: torch.Tensor, scale: torch.Tensor
+    ) -> torch.Tensor:
+        rows, cols = weight.shape
         expected = (rows, (cols + MXFP8_BLOCK_SIZE - 1) // MXFP8_BLOCK_SIZE)
         name = f"{self.prefix}.weight_scale_inv"
         if scale.shape != expected:
@@ -285,8 +286,23 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     def dequantize_checkpoint_weight(
         self, layer: torch.nn.Module, out_dtype: torch.dtype
     ) -> torch.Tensor:
+        weight = layer.weight.data
+        scale = layer.weight_scale_inv.data
+        if scale.ndim == 3:
+            # MLA post-load may also run after the linear's NPU layout transform.
+            # Recover checkpoint-layout views without changing the parameters.
+            cols, rows = weight.shape
+            groups = (cols + MXFP8_BLOCK_SIZE - 1) // MXFP8_BLOCK_SIZE
+            expected = ((groups + 1) // 2, rows, 2)
+            if scale.shape != expected:
+                raise ValueError(
+                    f"Invalid MXFP8 scale shape for {self.prefix}.weight_scale_inv: "
+                    f"expected {expected}, got {tuple(scale.shape)}."
+                )
+            weight = weight.transpose(0, 1)
+            scale = scale.transpose(0, 1).flatten(1)[:, :groups]
         return dequantize_mxfp8_checkpoint_weight(
-            layer.weight.data, self._checkpoint_scale(layer), out_dtype
+            weight, self._checkpoint_scale(weight, scale), out_dtype
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -301,7 +317,7 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             # Pair the scales for the NPU kernel, padding an odd final count
             # (e.g. K=4304 -> 135 scales -> 136 -> 68 pairs).
             scale_data = (
-                self._checkpoint_scale(layer)
+                self._checkpoint_scale(weight, scale_param.data)
                 if self.is_serialized
                 else scale_param.data
             )

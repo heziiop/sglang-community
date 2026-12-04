@@ -743,8 +743,8 @@ class DeepseekV2WeightLoaderMixin:
                 and isinstance(method, NPUMXFP8LinearMethod)
                 and method.is_serialized
             ):
-                # MLA consumes dense BMM weights. Read the checkpoint layout
-                # before the linear method packs it for MXFP8 matmul.
+                # MLA consumes dense BMM weights, including when the linear
+                # has already been laid out for MXFP8 matmul.
                 w = method.dequantize_checkpoint_weight(kv_b_proj, torch.bfloat16)
             elif hasattr(kv_b_proj, "qweight"):
                 # awq compatible, dequantize the weight if supported
