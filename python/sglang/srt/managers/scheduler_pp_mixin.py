@@ -330,6 +330,10 @@ class SchedulerPPMixin:
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
+                    # As in the mixed PP loop, relay host requests before
+                    # launching this step. Keep poll and output order unchanged.
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                    self._pp_send_capacity_digest()
 
                 self.process_bootstrapped_queue()
 
@@ -390,8 +394,6 @@ class SchedulerPPMixin:
 
                 self.process_disagg_prefill_transfer_queue()
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
-                    self._pp_send_capacity_digest()
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
