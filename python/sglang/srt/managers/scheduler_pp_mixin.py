@@ -379,6 +379,11 @@ class SchedulerPPMixin:
                         )
                     )
 
+                # The normal PP exchange above is unchanged. Only the last
+                # stage already owns this microbatch's sampled output.
+                if cur_batch and self.pp_group.is_last_rank:
+                    self.maybe_enqueue_tail_kv(cur_batch, result, self.launch_event)
+
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()

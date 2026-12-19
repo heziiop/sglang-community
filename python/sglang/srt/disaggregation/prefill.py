@@ -24,6 +24,7 @@ import logging
 import time
 from array import array
 from collections import deque
+from copy import copy
 from http import HTTPStatus
 from typing import TYPE_CHECKING, List, Optional
 
@@ -1356,8 +1357,7 @@ class SchedulerDisaggregationPrefillMixin:
                     == "prefill_complete"
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
-                if not req.pending_bootstrap:
-                    self.send_kv_chunk(req, last_chunk=True)
+                self._finish_prefill_kv_send(req, next_token_id)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1778,6 +1778,117 @@ class SchedulerDisaggregationPrefillMixin:
             req.disagg_kv_sender._early_send_wait_event = ev
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
+    def _finish_prefill_kv_send(self: Scheduler, req: Req, next_token_id: int) -> None:
+        early = getattr(req, "_pd_tail_send", None)
+        if early is None:
+            if not req.pending_bootstrap:
+                self.send_kv_chunk(req, last_chunk=True)
+            return
+        sender, room, token = early
+        if (
+            sender is not req.disagg_kv_sender
+            or room != req.bootstrap_room
+            or token != next_token_id
+            or req.start_send_idx != len(req.origin_input_ids)
+        ):
+            raise RuntimeError(f"Early KV metadata disagrees with PP result: {req.rid}")
+        del req._pd_tail_send
+
+    def maybe_enqueue_tail_kv(
+        self: Scheduler, batch: ScheduleBatch, result: GenerationBatchResult, event
+    ) -> None:
+        """Send a fully bootstrapped DSA extend without waiting for PP retirement."""
+        if not _is_npu or not envs.SGLANG_PD_PP2_EARLY_KV.get():
+            return
+        p = get_parallel()
+        draft = result.next_draft_input
+        logits = result.logits_output
+        if (
+            p.pp_size != 2
+            or p.pp_rank != 1
+            or p.pp_async_batch_depth != 0
+            or p.attn_tp_size != 1
+            or p.enable_cp_tp_group_sharing
+            or p.enable_dsa_cache_layer_split
+            or not self.disable_radix_cache
+            or self.enable_staging
+            or self.kv_checksum_computer is not None
+            or not self.spec_algorithm.is_eagle()
+            or len(batch.reqs) != 1
+            or batch.chunked_req is not None
+            or not batch.forward_mode.is_extend()
+            or result.next_token_ids is None
+            or result.next_token_ids.numel() != 1
+            or draft is None
+            or draft.topk_p is None
+            or draft.topk_index is None
+            or draft.hidden_states is None
+            or result.routed_experts_output is not None
+            or result.indexer_topk_output is not None
+            or (
+                logits is not None
+                and (
+                    logits.auxiliary_device_output is not None
+                    or logits.sampling_mask_output is not None
+                    or logits.customized_info is not None
+                )
+            )
+        ):
+            return
+        req = batch.reqs[0]
+        sender = req.disagg_kv_sender
+        mgr = getattr(sender, "kv_mgr", None)
+        if (
+            self.disagg_prefill_bootstrap_queue.transfer_backend
+            not in (TransferBackend.ASCEND, TransferBackend.MOONCAKE)
+            or not isinstance(mgr, CommonKVManager)
+            # CommonKVSender owns CP partitioning. In CP0-only mode the
+            # other ranks must still retire dummy sends on the normal path.
+            or mgr.is_dummy_cp_rank
+            or mgr.kv_shard_size != 1
+            or mgr.deferred_bootstrap is not None
+            or not mgr.kv_args.state_types
+            or any(s != StateType.DSA for s in mgr.kv_args.state_types)
+            or req.pending_bootstrap
+            or req.metadata_buffer_index < 0
+            or req.start_send_idx != 0
+            or getattr(req, "_pd_tail_send", None) is not None
+            or req.extend_end != len(req.origin_input_ids)
+            or req.output_ids
+            or req.return_sampling_mask
+            or req.return_logprob
+            or req.grammar is not None
+            or req.customized_info
+            or req.discard_output_reason is not None
+            or req.is_retracted
+            or is_aborted(req)
+            or is_health_check_req(req)
+            or not req.bootstrap_room
+            or req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST)
+            or mgr.request_status.get(req.bootstrap_room) != KVPoll.WaitingForInput
+        ):
+            return
+
+        # Wait for the local forward including MTP. Publish the metadata from
+        # a private view without appending to the real request's output_ids.
+        event.synchronize()
+        view = copy(req)
+        token = int(result.next_token_ids.item())
+        view.output_ids = array("q", [token])
+        view.output_topk_p = draft.topk_p[0]
+        view.output_topk_index = draft.topk_index[0]
+        view.hidden_states_tensor = draft.hidden_states[0].cpu().clone()
+        view.output_dsa_topk_indices = (
+            draft.dsa_topk_indices[0].cpu().clone()
+            if draft.dsa_topk_indices is not None
+            else None
+        )
+        self.disagg_metadata_buffers.set_buf(view)
+        # Preserve original request identity for transfer tracking, polling
+        # and release. Never rewrite the slot while a send may be reading it.
+        self._send_kv_chunk(req, last_chunk=True, metadata_ready=True)
+        req._pd_tail_send = (sender, req.bootstrap_room, token)
+
     def send_kv_chunk(
         self,
         req: Req,
@@ -1810,6 +1921,8 @@ class SchedulerDisaggregationPrefillMixin:
         req: Req,
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
+        *,
+        metadata_ready: bool = False,
     ) -> None:
         """
         Send a prefilled chunk to the decode server
@@ -1878,7 +1991,8 @@ class SchedulerDisaggregationPrefillMixin:
         state_types = ()
         if last_chunk:
             try:
-                self.disagg_metadata_buffers.set_buf(req)
+                if not metadata_ready:
+                    self.disagg_metadata_buffers.set_buf(req)
             except CustomizedInfoError as exc:
                 # customized_info may be unserializable or exceed the transfer buffer.
                 req.customized_info = None
