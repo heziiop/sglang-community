@@ -153,6 +153,9 @@ class _MegaMoEState:
     valid_topk_ids: bool = False
     ep_size: int = 0
     chunk_count: int = 1
+    # The prefill limit may be smaller than the shared prefill/decode buffer.
+    chunk_size: int = 0
+    chunk_offset: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -343,6 +346,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 valid_topk_ids=valid_topk_ids,
                 ep_size=self.ep_size,
                 chunk_count=chunk_count,
+                chunk_size=capacity if chunk_count > 1 else 0,
             ),
         )
 
