@@ -651,7 +651,12 @@ def forward_dsa_prepare_npu(
     if backend.uses_dcp_partial_attention(forward_batch):
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
-    topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
+    maybe_capture_indexer_topk(
+        m.layer_id,
+        topk_indices,
+        forward_batch=forward_batch,
+        is_draft_worker=backend.is_draft_worker,
+    )
 
     return (
         q_pe,

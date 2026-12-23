@@ -1368,6 +1368,95 @@ class TestGlmBlockInterleave(CustomTestCase):
                         self.assertEqual(cursor, 1040)
                         self.assertEqual(len(fm.block_tables), 258 + 1)
 
+    def test_capture_restores_sequence_order_only_for_diagnostics(self):
+        from sglang.srt.layers.cp.utils import get_block_interleave_strategy
+        from sglang.srt.state_capturer import indexer_topk, routed_experts
+
+        strategy = InterleaveCPStrategy(2, block_size=4)
+        for lengths in ([3, 8], [1, 2]):
+            with (
+                self.subTest(lengths=lengths),
+                patch.object(cp_base, "_STRATEGY", strategy),
+                get_parallel().override(attn_cp_size=2, attn_cp_rank=0),
+                patch(
+                    "sglang.srt.layers.cp.interleave.is_allocation_symmetric",
+                    return_value=False,
+                ),
+            ):
+                batch = self._batch(strategy, lengths, [10, 20])
+                expected = batch.input_ids.int().view(-1, 1)
+                local = strategy.shard_hidden_states(expected, batch)
+                with get_parallel().override(attn_cp_rank=1):
+                    other = strategy.shard_hidden_states(expected, batch)
+                gathered = torch.cat((local, other))
+                gather = MagicMock(side_effect=lambda out, x: out.copy_(gathered))
+                group = SimpleNamespace(world_size=2, all_gather_into_tensor=gather)
+                cap = MagicMock(
+                    block_interleave_strategy=get_block_interleave_strategy()
+                )
+                experts = routed_experts.RoutedExpertsCapturer.__new__(
+                    routed_experts.RoutedExpertsCapturer
+                )
+                experts.block_interleave_strategy = strategy
+                experts.device_topk_size = 2
+                experts.num_fused_shared_experts = 1
+                experts.device_cache = cache = MagicMock()
+                with (
+                    get_parallel().override(attn_cp_group=group),
+                    rc.get_forward().scoped(forward_batch=batch),
+                    patch.object(
+                        indexer_topk, "get_global_indexer_capturer"
+                    ) as get_cap,
+                    patch.object(routed_experts, "get_moe_a2a_backend") as backend,
+                ):
+                    capture = indexer_topk.maybe_capture_indexer_topk
+                    get_cap.return_value = None
+                    capture(0, local, forward_batch=batch)
+                    get_cap.return_value = cap
+                    capture(0, local, forward_batch=batch, is_draft_worker=True)
+                    gather.assert_not_called()
+                    cap.capture.assert_not_called()
+                    self.assertIs(capture(0, local, forward_batch=batch), local)
+                    torch.testing.assert_close(
+                        cap.capture.call_args.kwargs["topk_indices"], expected
+                    )
+                    backend.return_value.is_none.return_value = True
+                    experts.capture(0, gathered)
+                    self.assertEqual(gather.call_count, 1)
+                    backend.return_value.is_none.return_value = False
+                    experts.capture(1, local)
+                    experts.device_cache = None
+                    experts.capture(2, local)
+                    self.assertEqual(gather.call_count, 3)
+                    self.assertEqual(cache.capture.call_count, 2)
+                    for call in cache.capture.call_args_list:
+                        ids = call.args[1]
+                        torch.testing.assert_close(ids[:, :1], expected)
+                        self.assertTrue((ids[:, 1] == -1).all())
+                # The runner reads the original batch, without the eager
+                # copy's CP metadata. Restored rows already start at zero.
+                original = SimpleNamespace(
+                    forward_mode=batch.forward_mode,
+                    input_ids=batch.input_ids,
+                    extend_seq_lens_cpu=lengths,
+                    out_cache_loc=batch.input_ids,
+                    attn_cp_metadata=None,
+                )
+                experts.stage_start_layer, experts.stage_end_layer = 1, 2
+                experts.topk_size = 1
+                experts.device_cache = cache
+                cache.buffer = expected[:, None, :].expand(-1, 2, -1)
+                with (
+                    patch.object(
+                        routed_experts, "is_dp_attention_enabled", return_value=True
+                    ),
+                    patch.object(
+                        routed_experts, "_is_scattered_a2a_backend", return_value=False
+                    ),
+                ):
+                    rows = experts._get_local_slice(original, False, None)
+                    torch.testing.assert_close(rows[:, 0], expected)
+
     def test_packed_int8_kv_order(self):
         model = SimpleNamespace(
             kv_lora_rank=512,

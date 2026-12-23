@@ -21,6 +21,7 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_resources,
     get_schedule,
@@ -52,6 +53,8 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
     parallelism each stage appends its layers' rows to the relayed ones; the
     first stage stores the full rows once the last stage sends them back.
     """
+
+    block_interleave_strategy = None
 
     @staticmethod
     def create(
@@ -90,6 +93,10 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         device: str,
     ):
         self.num_fused_shared_experts = num_fused_shared_experts
+        if device == "npu":
+            from sglang.srt.layers.cp.utils import get_block_interleave_strategy
+
+            self.block_interleave_strategy = get_block_interleave_strategy()
         # Global ids [start, end) of this pipeline stage's layers; the whole
         # model without PP.
         self.stage_start_layer = stage_start_layer
@@ -135,7 +142,25 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             )
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
-        if self.device_cache is None and not _is_scattered_a2a_backend():
+        strategy = self.block_interleave_strategy
+        if strategy is not None:
+            from sglang.srt.layers.cp.interleave import (
+                cp_interleave_to_sequence_order,
+                is_interleave_extend,
+            )
+
+            batch = get_forward().forward_batch
+            if batch is None or not is_interleave_extend(batch):
+                strategy = None
+        gather_tp = strategy is None and _is_scattered_a2a_backend()
+        if strategy is not None:
+            if not get_moe_a2a_backend().is_none():
+                # Every CP peer must join, including ranks without a device cache.
+                topk_indices = strategy.gather_hidden_states(topk_indices, batch)
+            elif self.device_cache is not None:
+                # The FFN already gathered full padded shards in rank order.
+                topk_indices = cp_interleave_to_sequence_order(topk_indices, batch)
+        if self.device_cache is None and not gather_tp:
             return
         device_width = self.device_topk_size
         if topk_indices.shape[1] != device_width:
@@ -149,7 +174,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             topk_indices = F.pad(
                 topk_indices, (0, self.num_fused_shared_experts), value=-1
             )
-        if _is_scattered_a2a_backend():
+        if gather_tp:
             local_topk = topk_indices
             topk_indices = self.gather_buffer[
                 : local_topk.size(0) * get_parallel().attn_tp_size
@@ -196,7 +221,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         cuda_graph_batch: Optional[int],
     ) -> torch.Tensor:
         # Gathered rows start at buffer offset zero on every DP rank.
-        if is_dp_attention_enabled() and not _is_scattered_a2a_backend():
+        use_dp_slice = is_dp_attention_enabled() and not _is_scattered_a2a_backend()
+        if use_dp_slice and self.block_interleave_strategy is not None:
+            from sglang.srt.layers.cp.utils import is_cp_active
+
+            # Readback sees the batch before eager loading created CP metadata.
+            use_dp_slice = not is_cp_active(forward_batch)
+        if use_dp_slice:
             # GPU->CPU sync would break overlap; operate on CPU directly.
             local_start_pos, local_num_tokens = get_dp_local_slice_cpu(
                 forward_batch, can_run_graph, cuda_graph_batch

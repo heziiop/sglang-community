@@ -1394,6 +1394,11 @@ class ModelRunner:
         )
 
     def init_indexer_capturer(self):
+        if self.is_draft_worker and _is_npu:
+            # NextN may temporarily run without CP in the same process.
+            target = get_global_indexer_capturer()
+            if target is not None and target.block_interleave_strategy is not None:
+                return
         set_global_indexer_capturer(
             create_indexer_capturer(
                 model_config=self.model_config,
@@ -2059,7 +2064,11 @@ class ModelRunner:
                 no_copy_to_cpu=no_copy_to_cpu,
             )
 
-        if (indexer_capturer := get_global_indexer_capturer()) is not None:
+        indexer_capturer = get_global_indexer_capturer()
+        if indexer_capturer is not None and not (
+            self.is_draft_worker
+            and indexer_capturer.block_interleave_strategy is not None
+        ):
             output.indexer_topk_output = indexer_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,

@@ -258,6 +258,14 @@ def is_cp_active(forward_batch) -> bool:
     return strategy.can_apply(len(input_ids), forward_batch)
 
 
+def get_block_interleave_strategy() -> Optional[InterleaveCPStrategy]:
+    """Return the configured strategy even when a short batch uses unit blocks."""
+    strategy = get_cp_strategy()
+    if isinstance(strategy, InterleaveCPStrategy) and strategy.block_size > 1:
+        return strategy
+    return None
+
+
 def is_mla_cp_enabled() -> bool:
     """Return whether prefill CP is configured for an MLA attention backend."""
     return is_cp_enabled() and uses_mla_backend()
@@ -510,6 +518,7 @@ __all__ = [
     "ZigzagCPStrategy",
     "ZigzagContextParallelMetadata",
     "get_cp_strategy",
+    "get_block_interleave_strategy",
     "is_cp_active",
     "is_mla_cp_enabled",
     "is_mla_cp_active",

@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 
 class IndexerTopkCapturer(BaseTopkCapturer):
+    block_interleave_strategy = None
+
     def __init__(
         self,
         num_tokens: int,
@@ -28,6 +30,10 @@ class IndexerTopkCapturer(BaseTopkCapturer):
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
+        if device == "npu":
+            from sglang.srt.layers.cp.utils import get_block_interleave_strategy
+
+            self.block_interleave_strategy = get_block_interleave_strategy()
 
         attn_tp_size = get_parallel().attn_tp_size
         assert attn_tp_size == 1, "IndexerTopkCapturer now only supports DP attention"
@@ -63,7 +69,11 @@ def destroy_global_indexer_capturer():
 
 
 def maybe_capture_indexer_topk(
-    layer_id: int, topk_indices: Optional[torch.Tensor]
+    layer_id: int,
+    topk_indices: Optional[torch.Tensor],
+    *,
+    forward_batch=None,
+    is_draft_worker: bool = False,
 ) -> Optional[torch.Tensor]:
     """Capture topk for layer_id if a capturer is set; pass through unchanged.
 
@@ -73,7 +83,17 @@ def maybe_capture_indexer_topk(
     if topk_indices is None:
         return None
     if (cap := get_global_indexer_capturer()) is not None:
-        cap.capture(layer_id=layer_id, topk_indices=topk_indices)
+        captured = topk_indices
+        strategy = cap.block_interleave_strategy
+        if strategy is not None and is_draft_worker:
+            return topk_indices
+        if strategy is not None and forward_batch is not None:
+            from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+            if is_interleave_extend(forward_batch):
+                # Only the diagnostic copy is indexed by global KV slots.
+                captured = strategy.gather_hidden_states(topk_indices, forward_batch)
+        cap.capture(layer_id=layer_id, topk_indices=captured)
     return topk_indices
 
 
