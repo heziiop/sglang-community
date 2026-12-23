@@ -48,6 +48,10 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+from sglang.srt.layers.cp.interleave import (
+    interleave_contiguous_runs,
+    is_interleave_extend,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
@@ -65,6 +69,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     next_power_of_2,
 )
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -125,6 +130,8 @@ class ForwardMetadata:
     # CPU mirror of actual_seq_lengths_q_pa for host-side padding trims.
     actual_seq_lengths_q_pa_cpu: Optional[torch.Tensor] = None
     actual_seq_lengths_kv: Optional[torch.Tensor] = None
+    # Real TND rows before the block-interleave padding segments.
+    cp_query_num_tokens: Optional[int] = None
     seqused_q: Optional[torch.Tensor] = None  # Valid query counts; padding is 0.
     flash_mla_metadata: Optional[torch.Tensor] = None
     dcp_mtp_attn_mask: Optional[torch.Tensor] = None
@@ -1850,6 +1857,61 @@ class AscendAttnBackend(AttentionBackend):
         attn_output = attn_output.view(-1, num_heads * head_size)
         return attn_output
 
+    def _prepare_block_interleave_metadata(self, forward_batch, strategy) -> None:
+        """Share one causal Q segment per contiguous request run between LI/QLI and SFA."""
+        meta = forward_batch.attn_cp_metadata
+        fm = self.forward_metadata
+        lengths = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+        runs = interleave_contiguous_runs(
+            lengths, strategy.cp_rank, strategy.cp_size, meta.block_size
+        )
+        row_ids, q_ends = [], []
+        live = 0
+        for req, length in runs:
+            live += length
+            row_ids.append(req)
+            q_ends.append(live)
+
+        logical = meta.per_rank_logical_token or meta.per_rank_actual_token
+        if not runs or live != logical[strategy.cp_rank]:
+            raise ValueError("Block-interleave Q segments do not match the local shard")
+
+        # Read the original positions, including prefix offsets. The eager
+        # runner handles position sharding for RoPE independently.
+        local_positions = strategy.shard_position_ids(
+            forward_batch.positions, forward_batch
+        )
+        physical = local_positions.shape[0]
+        # Keep the TND endpoints equal to the physical Q tensor length. Padding
+        # gets a separate segment so it cannot extend a real request's KV range.
+        pad_kv = []
+        if physical > live:
+            req = max(range(len(lengths)), key=lengths.__getitem__)
+            while q_ends[-1] < physical:
+                count = min(physical - q_ends[-1], lengths[req])
+                row_ids.append(req)
+                q_ends.append(q_ends[-1] + count)
+                pad_kv.append(count)
+
+        # Upload the small host lists together. The end position of each
+        # real run gives the right-aligned visible KV length for sparse_mode=3.
+        device = local_positions.device
+        n = len(row_ids)
+        # Keep the int32 Q endpoints at the start of the allocation for the
+        # vendor kernels, including batches with an odd number of runs.
+        packed = async_h2d(q_ends + row_ids + pad_kv, dtype=torch.int32, device=device)
+        ends, req_ids, pad_lens = packed.split([n, n, len(pad_kv)])
+        positions = local_positions.index_select(0, ends[: len(runs)].long() - 1)
+        kv_lens = positions.to(torch.int32) + 1
+        if pad_kv:
+            kv_lens = torch.cat((kv_lens, pad_lens))
+        fm.block_tables = fm.block_tables.index_select(0, req_ids.long())
+        fm.actual_seq_lengths_q = ends
+        fm.actual_seq_lengths_kv = kv_lens
+        fm.cp_query_num_tokens = live
+        forward_batch.dsa_cp_local_positions = local_positions
+        forward_batch.dsa_cp_metadata_prepared = True
+
     def prepare_dsa_cp_metadata(self, forward_batch: ForwardBatch) -> None:
         if getattr(forward_batch, "dsa_cp_metadata_prepared", False):
             return
@@ -1867,6 +1929,13 @@ class AscendAttnBackend(AttentionBackend):
         fm = self.forward_metadata
         global_positions = forward_batch.positions
         if global_positions is None:
+            return
+
+        if (
+            is_interleave_extend(forward_batch)
+            and forward_batch.attn_cp_metadata.block_size > 1
+        ):
+            self._prepare_block_interleave_metadata(forward_batch, strategy)
             return
 
         device = global_positions.device
@@ -2304,7 +2373,7 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_lengths_kv,
             )
             logical_rows = getattr(self.forward_metadata, "cp_query_num_tokens", None)
-            if logical_rows is not None:
+            if logical_rows is not None and logical_rows < attn_out.shape[0]:
                 # All-masked physical PCP rows can produce NaNs. They must
                 # not reach the output projection or subsequent reductions.
                 attn_out[logical_rows:].zero_()

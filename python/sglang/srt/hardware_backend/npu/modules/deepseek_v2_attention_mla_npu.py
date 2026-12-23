@@ -413,6 +413,7 @@ def _save_glm_cp_int8(m, batch, latent_cache, k_nope, k_pe):
     # pool packer uses an independent scale per 128 values within one token.
     from sglang.srt.layers.cp.interleave import (
         attn_cp_interleave_gather,
+        cp_interleave_to_sequence_order,
         is_interleave_extend,
     )
     from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
@@ -440,10 +441,13 @@ def _save_glm_cp_int8(m, batch, latent_cache, k_nope, k_pe):
     if n < 4096 or n != loc.numel():
         return False
     cp = 16
-    rows = (n + cp - 1) // cp
     lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
-    if any(int(lengths[i]) != (n + cp - 1 - i) // cp for i in range(cp)):
+    block_size = getattr(meta, "block_size", 1)
+    if block_size == 1 and any(
+        int(lengths[i]) != (n + cp - 1 - i) // cp for i in range(cp)
+    ):
         return False
+    rows = max(lengths)
     rank = runtime_context.get_parallel().attn_cp_rank
     real = int(lengths[rank])
     # Use the same pack routine as NPUMLATokenToKVPool._set_kv_buffer_npu.
@@ -456,15 +460,17 @@ def _save_glm_cp_int8(m, batch, latent_cache, k_nope, k_pe):
         padded[:real].copy_(local)
         local = padded
     # Transport the record as opaque words, no numerical conversion.
-    gathered = attn_cp_interleave_gather(local.view(torch.int32)).view(torch.int8)
-    # Restore logical order. Cache this permutation on this forward batch
-    # only. Tail padding must never displace any real cache row.
-    idx = getattr(batch, "_glm_cp_row_order", None)
-    if idx is None:
-        idx = torch.arange(cp * rows, device=loc.device, dtype=torch.long)
-        idx = idx.view(cp, rows).t().contiguous().view(-1)[:n]
-        batch._glm_cp_row_order = idx
-    packed = gathered.index_select(0, idx)
+    gathered = attn_cp_interleave_gather(local.view(torch.int32))
+    if block_size > 1:
+        # Compact packed records use max(logical lengths) as the rank stride.
+        packed = cp_interleave_to_sequence_order(gathered, batch).view(torch.int8)
+    else:
+        idx = getattr(batch, "_glm_cp_row_order", None)
+        if idx is None:
+            idx = torch.arange(cp * rows, device=loc.device, dtype=torch.long)
+            idx = idx.view(cp, rows).t().contiguous().view(-1)[:n]
+            batch._glm_cp_row_order = idx
+        packed = gathered.view(torch.int8).index_select(0, idx)
     # Validate once per shape class on every rank, before using these bytes.
     # The decision depends only on identical host-side geometry on all ranks.
     key = (n % cp == 0, n > 16396)

@@ -914,6 +914,8 @@ class Envs:
     # this long, logging an error. A pause that never resumes means work the
     # resume depends on is stuck behind a parked chunk. 0 disables it.
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
+    # Ascend GLM DSA prefill CP. 1 keeps token interleave, 4 groups adjacent Qs.
+    SGLANG_CP_INTERLEAVE_BLOCK_SIZE = EnvInt(1)
 
     # ===================================================================
     # Tool calling and native web search

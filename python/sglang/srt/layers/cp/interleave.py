@@ -14,7 +14,7 @@
 
 """Interleave context parallel strategy shell.
 
-For ``cp_size = 4``, each rank owns every fourth token:
+For ``cp_size = 4``, each rank owns every fourth token by default:
 
     cp0: token0, token4, token8,  token12, token16, ...
     cp1: token1, token5, token9,  token13, token17, ...
@@ -24,18 +24,24 @@ For ``cp_size = 4``, each rank owns every fourth token:
 After all-gather, tokens are restored to the original order:
 
     token0, token1, token2, token3, token4, token5, token6, token7, ...
+
+With block size B, global row i belongs to rank (i // B) % cp_size.
+The cycle continues across requests. Only the attention metadata splits
+a block at a request boundary.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from functools import cached_property
+from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import (
     BaseContextParallelMetadata,
     ContextParallelStrategy,
@@ -71,6 +77,81 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
     return gathered
 
 
+def get_cp_interleave_block_size() -> int:
+    """Enable the opt-in layout only for Ascend GLM DSA and its NextN head."""
+    size = envs.SGLANG_CP_INTERLEAVE_BLOCK_SIZE.get()
+    if size <= 1:
+        return 1
+
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_glm_moe_dsa
+    from sglang.srt.runtime_context import process_model_config
+    from sglang.srt.utils import is_npu
+
+    if not is_npu() or get_parallel().dcp_enabled:
+        return 1
+    config = process_model_config().hf_config
+    if not is_glm_moe_dsa(config) or get_dsa_index_kpool(config) != 1:
+        return 1
+    return size
+
+
+def interleave_prefix_count(
+    total: int, cp_rank: int, cp_size: int, block_size: int = 1
+) -> int:
+    """Number of global indices in ``[0, total)`` owned by ``cp_rank``."""
+    if total <= 0:
+        return 0
+    if block_size <= 1:
+        return total // cp_size + int(total % cp_size > cp_rank)
+    cycle = cp_size * block_size
+    full_cycles, rem = divmod(total, cycle)
+    extra = max(0, min(block_size, rem - cp_rank * block_size))
+    return full_cycles * block_size + extra
+
+
+def interleave_contiguous_runs(
+    extend_lens: Sequence[int],
+    cp_rank: int,
+    cp_size: int,
+    block_size: int = 1,
+) -> List[Tuple[int, int]]:
+    """Contiguous ``(req_idx, run_len)`` blocks owned by ``cp_rank`` in local order.
+
+    Splits at both rank-stripe boundaries and request boundaries so a single run
+    never mixes tokens from different requests or non-consecutive positions.
+    """
+    runs: List[Tuple[int, int]] = []
+    if block_size <= 1:
+        tok_start = 0
+        for req_idx, raw_len in enumerate(extend_lens):
+            ext_len = int(raw_len)
+            if ext_len > 0:
+                offset = (cp_rank - tok_start) % cp_size
+                if offset < ext_len:
+                    count = (ext_len - 1 - offset) // cp_size + 1
+                    runs.extend((req_idx, 1) for _ in range(count))
+            tok_start += ext_len
+        return runs
+
+    cycle = cp_size * block_size
+    tok_start = 0
+    for req_idx, raw_len in enumerate(extend_lens):
+        ext_len = int(raw_len)
+        if ext_len > 0:
+            req_end = tok_start + ext_len
+            k_first = tok_start // cycle
+            k_last = (req_end - 1) // cycle
+            for k in range(k_first, k_last + 1):
+                stripe_lo = k * cycle + cp_rank * block_size
+                stripe_hi = stripe_lo + block_size
+                lo = tok_start if tok_start > stripe_lo else stripe_lo
+                hi = req_end if req_end < stripe_hi else stripe_hi
+                if lo < hi:
+                    runs.append((req_idx, hi - lo))
+        tok_start += ext_len
+    return runs
+
+
 @dataclass
 class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     per_rank_actual_token: Optional[List[int]] = None
@@ -83,6 +164,8 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # Only sequence-dependent graph segments use this capacity. Eager cache
     # operations and gathers must continue using total_seq_lens (live tokens).
     graph_num_tokens: Optional[int] = None
+    # Effective contiguous stripe size for this batch (1 = single-token interleave).
+    block_size: int = 1
 
 
 def is_interleave_extend(forward_batch):
@@ -109,6 +192,7 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
     if metadata.gather_index is not None:
         return hidden_states.index_select(0, metadata.gather_index)
     size = get_parallel().attn_cp_size
+    block_size = getattr(metadata, "block_size", 1)
     rows = hidden_states.shape[0] // size
     num_tokens = (
         metadata.graph_num_tokens
@@ -118,18 +202,27 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
     if _use_interleave_rows(hidden_states):
         from sglang.kernels.ops.memory.interleave_rows import interleave_rows
 
-        return interleave_rows(hidden_states, size, num_tokens)
-    return (
-        hidden_states.reshape(size, rows, *hidden_states.shape[1:])
-        .transpose(0, 1)
-        .flatten(0, 1)[:num_tokens]
-        .contiguous()
+        return interleave_rows(hidden_states, size, num_tokens, block_size=block_size)
+    if rows % block_size == 0:
+        return (
+            hidden_states.reshape(
+                size, rows // block_size, block_size, *hidden_states.shape[1:]
+            )
+            .transpose(0, 1)
+            .flatten(0, 2)[:num_tokens]
+            .contiguous()
+        )
+    flat_indices = torch.arange(num_tokens, device=hidden_states.device)
+    rank_idx = (flat_indices // block_size) % size
+    local_idx = (flat_indices // (size * block_size)) * block_size + (
+        flat_indices % block_size
     )
+    return hidden_states.index_select(0, rank_idx * rows + local_idx).contiguous()
 
 
 def _use_interleave_rows(x) -> bool:
-    """interleave_rows is a Triton kernel: any GPU device, contiguous rows."""
-    return x.device.type != "cpu" and x.is_contiguous()
+    """interleave_rows is a Triton kernel: any GPU/NPU device, >=2D contiguous rows."""
+    return x.device.type != "cpu" and x.is_contiguous() and x.ndim >= 2
 
 
 def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows):
@@ -144,25 +237,69 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
         return hidden_states
     metadata = forward_batch.attn_cp_metadata
     size = get_parallel().attn_cp_size
+    block_size = getattr(metadata, "block_size", 1)
     if metadata.gather_index is None and _use_interleave_rows(hidden_states):
         from sglang.kernels.ops.memory.interleave_rows import interleave_rows
 
-        return interleave_rows(hidden_states, size, gathered_rows, to_rank_major=True)
+        return interleave_rows(
+            hidden_states,
+            size,
+            gathered_rows,
+            to_rank_major=True,
+            block_size=block_size,
+        )
     padded = hidden_states.new_zeros((gathered_rows, *hidden_states.shape[1:]))
     if metadata.gather_index is not None:
         return padded.index_copy_(0, metadata.gather_index, hidden_states)
-    padded[: hidden_states.shape[0]] = hidden_states
-    return (
-        padded.reshape(-1, size, *hidden_states.shape[1:])
-        .transpose(0, 1)
-        .flatten(0, 1)
-        .contiguous()
+    rank_rows = gathered_rows // size
+    if rank_rows % block_size == 0:
+        padded[: hidden_states.shape[0]] = hidden_states
+        return (
+            padded.reshape(
+                rank_rows // block_size, size, block_size, *hidden_states.shape[1:]
+            )
+            .transpose(0, 1)
+            .flatten(0, 2)
+            .contiguous()
+        )
+    out_idx = torch.arange(gathered_rows, device=hidden_states.device)
+    rank_idx = out_idx // rank_rows
+    local_idx = out_idx % rank_rows
+    src = (
+        (local_idx // block_size) * (size * block_size)
+        + rank_idx * block_size
+        + (local_idx % block_size)
     )
+    in_rows = hidden_states.shape[0]
+    if in_rows == 0:
+        return padded
+    valid = src < in_rows
+    safe_src = src.clamp_max(in_rows - 1)
+    out = hidden_states.index_select(0, safe_src)
+    mask_shape = (gathered_rows,) + (1,) * (hidden_states.ndim - 1)
+    return torch.where(valid.view(mask_shape), out, out.new_zeros(())).contiguous()
 
 
 class InterleaveCPStrategy(ContextParallelStrategy):
     name = "interleave"
     kind = ContextParallelStrategyKind.INTERLEAVE
+
+    def __init__(self, cp_size: int, block_size: Optional[int] = None):
+        super().__init__(cp_size=cp_size)
+        self._block_size = block_size
+
+    @cached_property
+    def block_size(self) -> int:
+        # Strategy construction can precede publication of the model config.
+        if self._block_size is not None:
+            return max(1, int(self._block_size))
+        return get_cp_interleave_block_size()
+
+    def _block_size_for_tokens(self, total: int) -> int:
+        # Keep every participating rank nonempty on small batches.
+        if total <= (self.cp_size - 1) * self.block_size:
+            return max(1, total // self.cp_size)
+        return self.block_size
 
     def moe_num_token_non_padded(self, forward_batch):
         """Mask physical CP padding before the dispatch/combine all-to-alls.
@@ -202,9 +339,11 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             extend_seqs_len[-1] += pad_len
 
         total_seq_lens = sum(extend_seqs_len)
-        base_len, extra = divmod(total_seq_lens, self.cp_size)
+        eff_block = self._block_size_for_tokens(total_seq_lens)
+
         per_rank_actual_token = [
-            base_len + (rank < extra) for rank in range(self.cp_size)
+            interleave_prefix_count(total_seq_lens, rank, self.cp_size, eff_block)
+            for rank in range(self.cp_size)
         ]
 
         return InterleaveContextParallelMetadata(
@@ -212,45 +351,93 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             max_rank_len=[max(per_rank_actual_token)] * self.cp_size,
             total_seq_lens=total_seq_lens,
             bs=len(extend_seqs_len),
+            block_size=eff_block,
         )
 
     def shard_hidden_states(self, x: Any, forward_batch) -> Any:
         metadata = forward_batch.attn_cp_metadata
-        local_x = self._interleave_shard(x[: metadata.total_seq_lens])
+        local_x = self._interleave_shard(
+            x[: metadata.total_seq_lens], block_size=getattr(metadata, "block_size", 1)
+        )
         return pad_local_rows(local_x, metadata, dim=0)
 
     def shard_position_ids(self, positions: Any, forward_batch) -> Any:
-        metadata = forward_batch.attn_cp_metadata
-        local_positions = self._interleave_shard(positions[: metadata.total_seq_lens])
-        return pad_local_rows(local_positions, metadata, dim=0)
+        return self.shard_hidden_states(positions, forward_batch)
 
-    def _interleave_shard(self, input_: Any) -> Any:
+    def _interleave_shard(self, input_: Any, block_size: Optional[int] = None) -> Any:
         cp_size = self.cp_size
         cp_rank = self.cp_rank
-        if isinstance(input_, (tuple, list)):
-            indices = range(cp_rank, len(input_), cp_size)
-            return input_[indices]
+        blk = self.block_size if block_size is None else block_size
+        if blk <= 1:
+            if isinstance(input_, (tuple, list)):
+                return input_[cp_rank::cp_size]
+
+            tokens = len(input_)
+            if tokens % cp_size != 0:
+                cur_len = tokens // cp_size + (tokens % cp_size > cp_rank)
+                if cur_len == 0:
+                    return input_.new_empty(0, *input_.shape[1:])
+                indices = torch.arange(cp_rank, tokens, cp_size, device=input_.device)
+                return input_[indices]
+
+            return input_.view(-1, cp_size, *input_.shape[1:])[:, cp_rank].contiguous()
 
         tokens = len(input_)
-        if tokens % cp_size != 0:
-            cur_len = tokens // cp_size + (tokens % cp_size > cp_rank)
-            if cur_len == 0:
-                return input_.new_empty(0, *input_.shape[1:])
-            indices = torch.arange(cp_rank, tokens, cp_size, device=input_.device)
-            return input_[indices]
+        cycle = cp_size * blk
+        if isinstance(input_, (tuple, list)):
+            out = []
+            for start in range(cp_rank * blk, tokens, cycle):
+                out.extend(input_[start : min(start + blk, tokens)])
+            return type(input_)(out)
 
-        return input_.view(-1, cp_size, *input_.shape[1:])[:, cp_rank].contiguous()
+        if tokens % cycle == 0:
+            return (
+                input_.view(-1, cp_size, blk, *input_.shape[1:])[:, cp_rank]
+                .reshape(-1, *input_.shape[1:])
+                .contiguous()
+            )
+
+        cur_len = interleave_prefix_count(tokens, cp_rank, cp_size, blk)
+        if cur_len == 0:
+            return input_.new_empty(0, *input_.shape[1:])
+        local_l = torch.arange(cur_len, device=input_.device, dtype=torch.long)
+        indices = (local_l // blk) * cycle + cp_rank * blk + (local_l % blk)
+        return input_.index_select(0, indices)
 
     def local_q_indices(self, num_tokens: int, forward_batch) -> Any:
         device = getattr(getattr(forward_batch, "input_ids", None), "device", None)
         if device is None:
+            device = getattr(getattr(forward_batch, "positions", None), "device", None)
+        if device is None:
             device = torch.device("cpu")
-        return torch.arange(
-            self.cp_rank, int(num_tokens), self.cp_size, device=device, dtype=torch.long
+        meta = getattr(forward_batch, "attn_cp_metadata", None)
+        blk = getattr(meta, "block_size", None)
+        if blk is None:
+            blk = self._block_size_for_tokens(num_tokens)
+        if blk <= 1:
+            return torch.arange(
+                self.cp_rank,
+                int(num_tokens),
+                self.cp_size,
+                device=device,
+                dtype=torch.long,
+            )
+        cur_len = interleave_prefix_count(
+            int(num_tokens), self.cp_rank, self.cp_size, blk
+        )
+        if cur_len == 0:
+            return torch.empty(0, device=device, dtype=torch.long)
+        local_l = torch.arange(cur_len, device=device, dtype=torch.long)
+        return (
+            (local_l // blk) * (self.cp_size * blk)
+            + self.cp_rank * blk
+            + (local_l % blk)
         )
 
     def shard_local_tokens(self, input_: Any) -> Any:
-        return self._interleave_shard(input_)
+        return self._interleave_shard(
+            input_, block_size=self._block_size_for_tokens(len(input_))
+        )
 
     def shard_per_request(
         self,
@@ -258,10 +445,25 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         extend_seqs: Any,
     ):
         """Build device outputs in the shared kernel to keep the split graph-safe."""
-        from sglang.kernels.ops.attention.dsa.cp_split import dsa_cp_interleave_q_seqs
-
         cp_size = self.cp_size
         cp_rank = self.cp_rank
+        if self.block_size > 1:
+            total = sum(int(x) for x in extend_seqs_cpu)
+            eff_block = self._block_size_for_tokens(total)
+            counts = interleave_rows_per_request(
+                extend_seqs_cpu, cp_rank, cp_size, block_size=eff_block
+            )
+            bs_idx_cpu = [i for i, q_len in enumerate(counts) if q_len > 0]
+            q_lens_cpu = [q_len for q_len in counts if q_len > 0]
+            q_lens = torch.tensor(
+                q_lens_cpu, dtype=extend_seqs.dtype, device=extend_seqs.device
+            )
+            bs_idx = torch.tensor(
+                bs_idx_cpu, dtype=torch.int32, device=extend_seqs.device
+            )
+            return q_lens_cpu, q_lens, bs_idx_cpu, bs_idx
+
+        from sglang.kernels.ops.attention.dsa.cp_split import dsa_cp_interleave_q_seqs
 
         extra_seq = 0
         q_lens_cpu: List[int] = []
@@ -332,8 +534,10 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if metadata.gather_index is not None:
             return gathered.index_select(0, metadata.gather_index)
 
-        # Equal per-rank lengths: one interleave copy restores the original
-        # token order; cheaper than the index_select fallback below.
+        if getattr(metadata, "block_size", 1) > 1:
+            return cp_interleave_to_sequence_order(gathered, forward_batch)
+
+        # Retain the existing token-interleave fast path for equal ranks.
         actual = metadata.per_rank_actual_token
         if total_tokens == self.cp_size * physical_rank_len and all(
             int(n) == physical_rank_len for n in actual
@@ -416,13 +620,16 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
 
 def interleave_rows_per_request(
-    extend_lens: List[int], cp_rank: int, cp_size: int
+    extend_lens: List[int], cp_rank: int, cp_size: int, block_size: int = 1
 ) -> List[int]:
-    """Rows of each request a CP rank holds: global token index congruent to cp_rank."""
+    """Rows of each request a CP rank holds under token- or block-interleave."""
     counts, start = [], 0
     for n in extend_lens:
         end = start + n
-        counts.append((end - 1 - cp_rank) // cp_size - (start - 1 - cp_rank) // cp_size)
+        counts.append(
+            interleave_prefix_count(end, cp_rank, cp_size, block_size)
+            - interleave_prefix_count(start, cp_rank, cp_size, block_size)
+        )
         start = end
     return counts
 
