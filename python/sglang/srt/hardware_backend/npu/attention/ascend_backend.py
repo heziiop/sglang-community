@@ -578,6 +578,30 @@ class AscendAttnBackend(AttentionBackend):
         self.glm_zigzag_cp = self._init_glm_zigzag_cp(
             model_runner.model_config.hf_config
         )
+        self.glm_zigzag_qsfa = self._resolve_glm_zigzag_qsfa(model_runner.model_config)
+
+    def _resolve_glm_zigzag_qsfa(self, config):
+        if self.glm_zigzag_cp is None or self.kv_cache_dtype != torch.int8:
+            return None
+        enabled = envs.SGLANG_NPU_GLM53_ZIGZAG_QSFA.get()
+        if enabled is None:
+            # GLM-5.2 and GLM-5.3 share the same HF architecture.
+            import re
+
+            enabled = re.search(r"glm[-_]?5[._]?3(?!\d)", str(config.model_path), re.I)
+        if not enabled:
+            return None
+
+        # Older wheels expose the same op name but only support mode 0.
+        op = getattr(torch.ops.npu, "kv_quant_sparse_flash_attention", None)
+        if op is None or not any(
+            arg.name == "sparse_mode" for arg in op.default._schema.arguments
+        ):
+            logger.warning("Causal QSFA unavailable, using torch_npu for GLM Zigzag")
+            return None
+        from sgl_kernel_npu.operators.attention import kv_quant_sparse_flash_attention
+
+        return kv_quant_sparse_flash_attention
 
     def _init_glm_zigzag_cp(self, hf_config) -> Optional[ZigzagCPStrategy]:
         # The runner checks can_apply before it asks us for forward metadata.
@@ -2049,6 +2073,32 @@ class AscendAttnBackend(AttentionBackend):
         # call against the full (gathered) KV, no prev/next balance split.
         topk_indices = _expand_dsa_sparse_indices(topk_indices)
         if self.token_to_kv_pool.dsa_kv_cache_store_fp8:
+            live = getattr(self.forward_metadata, "cp_query_num_tokens", None)
+            qsfa = getattr(self, "glm_zigzag_qsfa", None)
+            if (
+                qsfa is not None
+                and live is not None
+                and self.qk_rope_head_dim == 64
+                and k_nope.dtype == torch.int8
+                and k_nope.ndim == 4
+                and k_nope.shape[2:] == (1, 656)
+                and 0 < k_nope.shape[1] <= 1024
+                and k_nope.shape[1] % 16 == 0
+                and getattr(self.token_to_kv_pool, "quant_block_size", None) == 128
+            ):
+                # The final cumulative Q end excludes the physical CP tail.
+                return qsfa(
+                    query=q_nope[:live],
+                    query_rope=q_pe[:live],
+                    packed_kv=k_nope,
+                    sparse_indices=topk_indices[:live],
+                    block_table=self.forward_metadata.block_tables.to(torch.int32),
+                    actual_seq_lengths_query=actual_seq_qlen,
+                    actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    scale_value=layer.scaling,
+                    sparse_mode=3,
+                    return_softmax_lse=False,
+                )[0]
             return self._forward_packed_sparse(
                 q_nope,
                 q_pe,
@@ -2376,7 +2426,11 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_lengths_kv,
             )
             logical_rows = getattr(self.forward_metadata, "cp_query_num_tokens", None)
-            if logical_rows is not None and logical_rows < attn_out.shape[0]:
+            if attn_out.shape[0] == logical_rows and logical_rows < q_nope.shape[0]:
+                attn_out = torch.nn.functional.pad(
+                    attn_out, (0, 0, 0, 0, 0, q_nope.shape[0] - logical_rows)
+                )
+            elif logical_rows is not None and logical_rows < attn_out.shape[0]:
                 # All-masked physical PCP rows can produce NaNs. They must
                 # not reach the output projection or subsequent reductions.
                 attn_out[logical_rows:].zero_()

@@ -1286,6 +1286,67 @@ class TestAscendGLMZigzagPrefillCP(CustomTestCase):
                         begin = end
                     self.assertEqual(begin, indices.numel())
 
+    def test_legacy_qsfa_without_sparse_mode_falls_back(self):
+        config = SimpleNamespace(model_path="zai-org/GLM-5.3")
+        legacy = MagicMock()
+        legacy.default._schema.arguments = [SimpleNamespace(name="scale_value")]
+        with (
+            patch.object(
+                ascend_backend.envs.SGLANG_NPU_GLM53_ZIGZAG_QSFA,
+                "get",
+                return_value=None,
+            ),
+            patch.object(
+                torch.ops.npu, "kv_quant_sparse_flash_attention", legacy, create=True
+            ),
+        ):
+            self.assertIsNone(self.backend._resolve_glm_zigzag_qsfa(config))
+
+    def test_causal_qsfa_uses_live_rows_and_restores_physical_shape(self):
+        self.pool.dsa_kv_cache_store_fp8 = True
+        self.pool.quant_block_size = 128
+        key = torch.empty(2, 128, 1, 656, dtype=torch.int8)
+        self.pool.get_kv_buffer = lambda layer: (key, None)
+        batch = self._batch([65, 1], [10, 3])
+        self.backend.prepare_dsa_cp_metadata(batch)
+        fm = self.backend.forward_metadata
+        live = fm.cp_query_num_tokens
+        for rows in (live, live + 2):
+            q = torch.ones(rows, 2, 512, dtype=torch.bfloat16)
+            rope = torch.ones(rows, 2, 64, dtype=q.dtype)
+            topk = torch.zeros(rows, 2048, dtype=torch.int32)
+            qsfa = MagicMock(return_value=(q[:live], None, None))
+            self.backend.glm_zigzag_qsfa = qsfa
+            with patch.multiple(
+                ascend_backend,
+                get_dsa_token_shard_plan=lambda *a, **kw: None,
+                is_dsa_enable_prefill_cp=lambda: True,
+            ):
+                out = self.backend.forward_sparse(
+                    q,
+                    None,
+                    None,
+                    SimpleNamespace(layer_id=0, scaling=0.5),
+                    batch,
+                    save_kv_cache=False,
+                    q_rope=rope,
+                    topk_indices=topk,
+                )
+            qsfa.assert_called_once()
+            args = qsfa.call_args.kwargs
+            self.assertEqual(args["sparse_mode"], 3)
+            self.assertFalse(args["return_softmax_lse"])
+            self.assertIs(args["packed_kv"], key)
+            self.assertIs(args["block_table"], fm.block_tables)
+            self.assertIs(args["actual_seq_lengths_query"], fm.actual_seq_lengths_q)
+            self.assertIs(args["actual_seq_lengths_kv"], fm.actual_seq_lengths_kv)
+            torch.testing.assert_close(args["query"], q[:live])
+            torch.testing.assert_close(args["query_rope"], rope[:live])
+            torch.testing.assert_close(args["sparse_indices"], topk[:live, None])
+            self.assertEqual(out.shape, q.shape)
+            torch.testing.assert_close(out[:live], q[:live])
+            self.assertTrue((out[live:] == 0).all())
+
     def test_indexer_and_sfa_keep_physical_rows_and_share_segments(self):
         for main in (torch.int8, torch.bfloat16):
             for index in (torch.int8, torch.bfloat16):
@@ -1335,7 +1396,10 @@ class TestAscendGLMZigzagPrefillCP(CustomTestCase):
         self.pool.get_index_k_buffer = MagicMock()
         self.pool.get_index_k_scale_buffer = MagicMock()
         self.pool.dsa_kv_cache_store_fp8 = packed_kv
-        key = torch.empty(1, 1, 1, 656 if packed_kv else 512, dtype=main)
+        # An older wheel must keep the torch_npu path even with a valid C8 layout.
+        self.backend.glm_zigzag_qsfa = None
+        self.pool.quant_block_size = 128
+        key = torch.empty(1, 128, 1, 656 if packed_kv else 512, dtype=main)
         key_rope = None if packed_kv else torch.empty(1, 1, 1, 64, dtype=main)
         self.pool.get_kv_buffer = lambda layer: (key, key_rope)
 

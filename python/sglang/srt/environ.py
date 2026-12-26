@@ -1317,6 +1317,8 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    # Auto-detect GLM-5.3 by model path unless explicitly overridden.
+    SGLANG_NPU_GLM53_ZIGZAG_QSFA = EnvBool(None)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
