@@ -1333,6 +1333,7 @@ class TestGlmBlockInterleave(CustomTestCase):
                     orig = batch.positions
                     backend = AscendAttnBackend.__new__(AscendAttnBackend)
                     backend.use_dsa = True
+                    backend.block_qsfa = MagicMock()
                     fm = ForwardMetadata(
                         block_tables=torch.arange(len(lengths)).view(-1, 1)
                     )
@@ -1363,10 +1364,56 @@ class TestGlmBlockInterleave(CustomTestCase):
                             )
                         cursor = end
                     self.assertEqual(cursor, batch.attn_cp_metadata.max_rank_len[rank])
+                    table, ends, kv_lens = fm.cp_qsfa_args
+                    local = reqs[valid]
+                    requests, counts = local.unique_consecutive(return_counts=True)
+                    real = len(requests)
+                    self.assertEqual(table[:real, 0].tolist(), requests.tolist())
+                    self.assertEqual(ends[:real].tolist(), counts.cumsum(0).tolist())
+                    self.assertEqual(
+                        kv_lens[:real].tolist(),
+                        (orig[valid[counts.cumsum(0) - 1]] + 1).tolist(),
+                    )
+                    self.assertEqual(ends[-1].item(), cursor)
+                    self.assertEqual(kv_lens[real:].sum().item(), cursor - len(valid))
                     if len(reqs) == 16512:
                         self.assertEqual(fm.cp_query_num_tokens, 1032)
                         self.assertEqual(cursor, 1040)
                         self.assertEqual(len(fm.block_tables), 258 + 1)
+                        self.assertEqual(ends.tolist(), [1032, 1040])
+
+    def test_block_qsfa_dispatch_and_fallback(self):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.token_to_kv_pool = SimpleNamespace(dsa_kv_cache_store_fp8=True)
+        backend.block_qsfa = MagicMock()
+        backend._forward_packed_sparse = MagicMock()
+        fm = backend.forward_metadata = ForwardMetadata(cp_query_num_tokens=5)
+        ids = torch.ones(8, 2, dtype=torch.int32)
+        args = (
+            torch.empty(8, 1, 512),
+            None,
+            None,
+            None,
+            ids,
+            SimpleNamespace(scaling=0.1),
+            None,
+            None,
+        )
+        backend.do_cp_balance_attn(*args)
+        backend._forward_packed_sparse.assert_called_once()
+        backend.block_qsfa.assert_not_called()
+        fm.cp_qsfa_args = (
+            torch.tensor([[1], [1]]),
+            torch.tensor([5, 8]),
+            torch.tensor([13, 3]),
+        )
+        backend.do_cp_balance_attn(*args)
+        call = backend.block_qsfa.call_args.kwargs
+        self.assertEqual(call["sparse_mode"], 0)
+        self.assertIs(call["block_table"], fm.cp_qsfa_args[0])
+        self.assertEqual(call["sparse_indices"].shape, (8, 1, 2))
+        self.assertTrue((ids[:5] == 1).all())
+        self.assertTrue((ids[5:] == -1).all())
 
     def test_capture_restores_sequence_order_only_for_diagnostics(self):
         from sglang.srt.layers.cp.utils import get_block_interleave_strategy

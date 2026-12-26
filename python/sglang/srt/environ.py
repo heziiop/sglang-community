@@ -916,6 +916,8 @@ class Envs:
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
     # Ascend GLM DSA prefill CP. 1 keeps token interleave, 4 groups adjacent Qs.
     SGLANG_CP_INTERLEAVE_BLOCK_SIZE = EnvInt(1)
+    # Use request-level packed QSFA for Ascend block-interleaved GLM prefill.
+    SGLANG_NPU_BLOCK_INTERLEAVE_QSFA = EnvBool(True)
 
     # ===================================================================
     # Tool calling and native web search

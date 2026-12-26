@@ -132,6 +132,8 @@ class ForwardMetadata:
     actual_seq_lengths_kv: Optional[torch.Tensor] = None
     # Real TND rows before the block-interleave padding segments.
     cp_query_num_tokens: Optional[int] = None
+    # Request-level (page table, cumulative Q ends, KV lengths) for mode 0.
+    cp_qsfa_args: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
     seqused_q: Optional[torch.Tensor] = None  # Valid query counts; padding is 0.
     flash_mla_metadata: Optional[torch.Tensor] = None
     dcp_mtp_attn_mask: Optional[torch.Tensor] = None
@@ -571,6 +573,31 @@ class AscendAttnBackend(AttentionBackend):
             self.dllm_block_size = self.dllm_config.block_size
 
         self.attn_cp_size = get_parallel().attn_cp_size
+        self.block_qsfa = self._resolve_block_qsfa()
+
+    def _resolve_block_qsfa(self):
+        if not (
+            self.use_dsa
+            and self.attn_cp_size > 1
+            and envs.SGLANG_CP_INTERLEAVE_BLOCK_SIZE.get() > 1
+            and envs.SGLANG_NPU_BLOCK_INTERLEAVE_QSFA.get()
+            and self.kv_cache_dtype == torch.int8
+            and self.model_dtype == torch.bfloat16
+            and self.qk_rope_head_dim == 64
+            and self.kv_lora_rank == 512
+        ):
+            return None
+
+        # Older wheels can expose the same name without the sparse_mode API.
+        op = getattr(torch.ops.npu, "kv_quant_sparse_flash_attention", None)
+        if op is None or not any(
+            arg.name == "sparse_mode" for arg in op.default._schema.arguments
+        ):
+            logger.warning("Block-interleaved QSFA unavailable, using torch_npu")
+            return None
+        from sgl_kernel_npu.operators.attention import kv_quant_sparse_flash_attention
+
+        return kv_quant_sparse_flash_attention
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
@@ -1858,7 +1885,7 @@ class AscendAttnBackend(AttentionBackend):
         return attn_output
 
     def _prepare_block_interleave_metadata(self, forward_batch, strategy) -> None:
-        """Share one causal Q segment per contiguous request run between LI/QLI and SFA."""
+        """Keep causal runs for the indexer and optionally group them for QSFA."""
         meta = forward_batch.attn_cp_metadata
         fm = self.forward_metadata
         lengths = [int(x) for x in forward_batch.extend_seq_lens_cpu]
@@ -1899,8 +1926,16 @@ class AscendAttnBackend(AttentionBackend):
         n = len(row_ids)
         # Keep the int32 Q endpoints at the start of the allocation for the
         # vendor kernels, including batches with an odd number of runs.
-        packed = async_h2d(q_ends + row_ids + pad_kv, dtype=torch.int32, device=device)
-        ends, req_ids, pad_lens = packed.split([n, n, len(pad_kv)])
+        last = []
+        if self.block_qsfa is not None:
+            # Runs are request ordered. Keep each local request's last visible
+            # position, then every padding segment even if it reuses a real page.
+            last = [i for i in range(len(runs) - 1) if row_ids[i] != row_ids[i + 1]]
+            last.extend(range(len(runs) - 1, n))
+        packed = async_h2d(
+            q_ends + row_ids + pad_kv + last, dtype=torch.int32, device=device
+        )
+        ends, req_ids, pad_lens, take = packed.split([n, n, len(pad_kv), len(last)])
         positions = local_positions.index_select(0, ends[: len(runs)].long() - 1)
         kv_lens = positions.to(torch.int32) + 1
         if pad_kv:
@@ -1909,6 +1944,13 @@ class AscendAttnBackend(AttentionBackend):
         fm.actual_seq_lengths_q = ends
         fm.actual_seq_lengths_kv = kv_lens
         fm.cp_query_num_tokens = live
+        if last:
+            take = take.long()
+            fm.cp_qsfa_args = (
+                fm.block_tables.index_select(0, take).int(),
+                ends.index_select(0, take),
+                kv_lens.index_select(0, take),
+            )
         forward_batch.dsa_cp_local_positions = local_positions
         forward_batch.dsa_cp_metadata_prepared = True
 
@@ -2046,6 +2088,25 @@ class AscendAttnBackend(AttentionBackend):
         # call against the full (gathered) KV, no prev/next balance split.
         topk_indices = _expand_dsa_sparse_indices(topk_indices)
         if self.token_to_kv_pool.dsa_kv_cache_store_fp8:
+            fm = self.forward_metadata
+            if fm.cp_qsfa_args is not None:
+                # Mode 3 on the indexer already enforces each row's causal
+                # boundary. Local Q positions can jump within a request.
+                if fm.cp_query_num_tokens < q_nope.shape[0]:
+                    topk_indices[fm.cp_query_num_tokens :].fill_(-1)
+                table, ends, lens = fm.cp_qsfa_args
+                return self.block_qsfa(
+                    query=q_nope,
+                    query_rope=q_pe,
+                    packed_kv=k_nope,
+                    sparse_indices=topk_indices,
+                    block_table=table,
+                    actual_seq_lengths_query=ends,
+                    actual_seq_lengths_kv=lens,
+                    scale_value=layer.scaling,
+                    sparse_mode=0,
+                    return_softmax_lse=False,
+                )[0]
             return self._forward_packed_sparse(
                 q_nope,
                 q_pe,
