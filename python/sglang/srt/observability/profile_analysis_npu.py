@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """NPU trace handling shared by serving and diffusion profilers.
 
-Non-daemon workers keep native analysis. Daemon workers submit a fresh parser
-interpreter after capture stops, without waiting for it or importing SGLang in
-it. Each parser writes its own log and status and exits when analysis finishes.
+Captures are always saved as raw data: native automatic analysis is disabled
+so parsing cannot perturb the workload being measured. Once the benchmark has
+finished, parse a capture offline with ``torch_npu.profiler.profiler.analyse``
+or run this module as a script on the capture directory. The helper starts a
+fresh parser interpreter without importing SGLang in it, and the parser writes
+its own log and status before exiting.
 """
 
 import argparse
 import contextlib
 import json
 import logging
-import multiprocessing
 import os
 import subprocess
 import sys
@@ -26,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 class NPUTraceHandler:
-    """Own NPU profiler patches, callbacks, and capture-stop/analysis policy.
+    """Own NPU profiler patches, capture-only callbacks, and offline analysis.
 
     The public helpers are stateless; callers keep their profiler's lifecycle.
     Imports stay local so the detached parser does not import SGLang or torch
@@ -62,16 +64,16 @@ class NPUTraceHandler:
 
     @staticmethod
     def get_on_trace_ready(log_dir: str) -> Callable[[Any], None]:
-        """Choose native analysis from the process mode, not the workload name."""
+        """Return a callback that only saves raw capture data.
+
+        ``analyse_flag=False`` is explicit so profiling never runs the native
+        parser on the capture path. Parse the saved capture offline after the
+        benchmark.
+        """
         from sglang.srt.hardware_backend.npu import get_torch_npu
 
-        # TODO(https://gitcode.com/Ascend/msprof/issues/265): Remove this
-        # daemon-specific background analysis workaround once supported
-        # torch_npu versions can automatically parse traces from multiprocessing
-        # daemon workers. Native analysis currently creates child processes,
-        # which daemon workers cannot spawn.
         return get_torch_npu().profiler.tensorboard_trace_handler(
-            log_dir, analyse_flag=not multiprocessing.current_process().daemon
+            log_dir, analyse_flag=False
         )
 
     @staticmethod
@@ -83,18 +85,18 @@ class NPUTraceHandler:
         rank: int | None = None,
         cpu_group=None,
     ) -> None:
-        """Stop capture and submit daemon analysis without waiting for parsing.
+        """Stop capture without starting analysis.
 
-        A rank opts into coordinated daemon capture-stop errors; an explicit
-        CPU group coordinates multiple ranks without using the default group.
-        SRT omits both and keeps its existing local stop/barrier behavior.
-        ``export_trace=False`` skips coordination and background submission for
-        local error cleanup. Native non-daemon callbacks retain their behavior.
+        A rank opts into coordinated capture-stop errors across the explicit
+        CPU group without using the default group. SRT omits both and keeps its
+        existing local stop/barrier behavior. ``export_trace=False`` skips
+        coordination for local error cleanup. Analysis is deliberately not
+        launched here: all parsing is left to an explicit offline step after
+        capture has finished.
         """
         import torch
 
-        daemon = multiprocessing.current_process().daemon
-        coordinate_errors = daemon and export_trace and rank is not None
+        coordinate_errors = export_trace and rank is not None
         error = None
         try:
             if synchronize:
@@ -111,22 +113,12 @@ class NPUTraceHandler:
             if cpu_group is not None:
                 world_size = torch.distributed.get_world_size(group=cpu_group)
                 if world_size > 1:
-                    # Coordinate capture errors, never background parser status.
+                    # Coordinate capture errors, never offline parser status.
                     errors = [None] * world_size
                     torch.distributed.all_gather_object(errors, error, group=cpu_group)
             if any(errors):
                 raise RuntimeError(
                     "NPU profiler stop failed: " + "; ".join(e for e in errors if e)
-                )
-
-        if daemon and export_trace:
-            try:
-                status = start_npu_profile_analysis(profiler.prof_if.prof_path)
-                logger.info("NPU profile analysis submitted; status: %s", status)
-            except Exception:
-                # Profiling analysis must not fail an otherwise valid generation.
-                logger.exception(
-                    "Could not start NPU profile analysis; raw data is retained"
                 )
 
 
@@ -169,7 +161,11 @@ def _write_status(
 
 
 def start_npu_profile_analysis(profiler_path: str) -> Path:
-    """Submit one rank's capture; the returned status path may not exist yet."""
+    """Parse one rank's capture offline; the returned status path may not exist yet.
+
+    This helper is for explicit post-benchmark analysis. Profiling itself never
+    calls it, so parsing can be started only after the workload has finished.
+    """
     if not profiler_path or not Path(profiler_path).is_dir():
         raise RuntimeError(
             f"NPU profiler did not produce a capture directory: {profiler_path!r}"

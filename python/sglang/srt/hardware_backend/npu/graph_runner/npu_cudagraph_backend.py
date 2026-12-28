@@ -399,7 +399,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             record_shapes=True,
             profile_memory=True,
             on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
-                output_dir, async_mode=True
+                output_dir,
+                # Save raw capture data only; parse it offline after profiling.
+                analyse_flag=False,
             ),
             experimental_config=experimental_config,
         )
