@@ -49,6 +49,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         layers=1,
         env=None,
         impl_env=None,
+        shared_args=None,
     ):
         hidden = _HIDDEN
         local_experts = num_experts // ep_size
@@ -138,7 +139,9 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             patch.object(
                 self.mega_mod,
                 "get_forward",
-                return_value=SimpleNamespace(forward_batch=forward_batch),
+                return_value=SimpleNamespace(
+                    forward_batch=forward_batch, npu_mega_moe_shared_args=shared_args
+                ),
             ),
             patch.object(
                 self.mega_mod.torch.ops,
@@ -228,6 +231,23 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                             call.kwargs["x_active_mask"].tolist(),
                             [1] * count + [0] * (size - count),
                         )
+
+    def test_shared_operands_survive_cp_chunks_with_empty_tail(self):
+        shared = [torch.ones(1)]
+        for valid in (0, 5, 8):
+            op, _, _ = self._run_layers(
+                rows=8,
+                chunk_size=4,
+                num_non_padded=valid,
+                shared_args={"shared_l1_weights": shared},
+            )
+            self.assertEqual(op.call_count, 2)
+            for i, call in enumerate(op.call_args_list):
+                self.assertIs(call.kwargs["shared_l1_weights"], shared)
+                self.assertEqual(
+                    call.kwargs["x_active_mask"].tolist(),
+                    [int(i * 4 + j < valid) for j in range(4)],
+                )
 
     def test_same_size_chunks_cache_different_masks_across_layers(self):
         op, _, _ = self._run_layers(
@@ -336,6 +356,33 @@ class TestMegaMoEFastPrepare(CustomTestCase):
 
 
 class TestArch22OperandCache(unittest.TestCase):
+    def test_w8a8_eplb_refreshes_captured_scale_rows(self):
+        from sglang.srt.hardware_backend.npu.moe import mega_moe
+
+        experts = SimpleNamespace()
+        layer = SimpleNamespace(mlp=SimpleNamespace(experts=experts))
+        model = SimpleNamespace(model=SimpleNamespace(layers=[None, layer]))
+        captured = []
+        for prefix in ("w13", "w2"):
+            scale = torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16)
+            setattr(experts, f"{prefix}_weight_scale", scale)
+            setattr(
+                experts,
+                f"_mega_moe_{prefix}_weights",
+                SimpleNamespace(experts=[torch.empty(1, 2)] * 2),
+            )
+            _, rows, _ = mega_moe._arch22_expert_args(
+                experts, prefix, False, True, torch.int64
+            )
+            captured.append((rows, [row.data_ptr() for row in rows]))
+            scale.copy_(scale.flip(0))
+
+        mega_moe.refresh_mega_moe_operands_after_eplb(model, [1])
+        for rows, pointers in captured:
+            self.assertEqual([row.data_ptr() for row in rows], pointers)
+            values = torch.stack(rows).int().view(torch.float32)
+            self.assertEqual(values.tolist(), [[3, 4], [1, 2]])
+
     def test_prebuilt_operands_keep_addresses_on_refresh(self):
         from sglang.srt.hardware_backend.npu.moe import mega_moe
 

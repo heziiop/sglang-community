@@ -742,6 +742,8 @@ class ForwardFlags:
         # One-shot NPU router contract: TopK emits valid, distinct expert ids on
         # every row (including zero-weight padded rows). Consumed by ascend_ops.
         "npu_moe_valid_topk_ids": False,
+        # Scoped to one Ascend MegaMoE call, from routing through combine.
+        "npu_mega_moe_shared_args": None,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
@@ -768,6 +770,7 @@ class ForwardFlags:
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
             "npu_moe_valid_topk_ids",
+            "npu_mega_moe_shared_args",
         }
     )
 

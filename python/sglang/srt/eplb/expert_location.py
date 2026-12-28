@@ -48,14 +48,29 @@ def _scale_published_ep_size() -> bool:
 
 
 def get_eplb_group() -> torch.distributed.ProcessGroup | None:
-    """Reuse NPU TP for non-elastic, PP=1 EPLB when TP spans WORLD."""
+    """Reuse NPU stage-local TP group for non-elastic EPLB (PP=1 or PP>1)."""
     if get_device().device != "npu" or get_exec().moe.elastic_ep_backend is not None:
         return None
     parallel = get_parallel()
-    # Statistics use global ranks and root 0, so TP must cover the whole WORLD.
-    if parallel.pp_size != 1 or parallel.tp_size != torch.distributed.get_world_size():
-        return None
-    return parallel.tp_group.device_group
+    if parallel.pp_size == 1:
+        if parallel.tp_size != torch.distributed.get_world_size():
+            return None
+        return parallel.tp_group.device_group
+    if (
+        parallel.tp_size == parallel.moe_ep_size
+        and parallel.tp_group is not None
+        and parallel.tp_group.device_group is not None
+    ):
+        return parallel.tp_group.device_group
+    return None
+
+
+def _eplb_num_nodes() -> int:
+    parallel = get_parallel()
+    if parallel.pp_size > 1 and get_eplb_group() is not None:
+        # A stage can occupy part of a node, a whole node or several nodes.
+        return max(1, parallel.nnodes // parallel.pp_size)
+    return parallel.nnodes
 
 
 def _prefer_same_node_experts() -> bool:
@@ -218,7 +233,7 @@ class ExpertLocationMetadata:
         model_config_for_expert_location = common["model_config_for_expert_location"]
         num_physical_experts = common["num_physical_experts"]
         num_groups = model_config_for_expert_location.num_groups
-        num_nodes = 1 if use_flat_topology else get_parallel().nnodes
+        num_nodes = 1 if use_flat_topology else _eplb_num_nodes()
 
         from sglang.srt.eplb import eplb_algorithms
 
@@ -645,8 +660,13 @@ def broadcast_global_expert_location_metadata(
         cohort_ranks=range(torch.distributed.get_world_size(group=group)),
         group_rank=rank_in_group,
     ):
+        global_src = (
+            torch.distributed.get_global_rank(group, src_rank)
+            if group is not None
+            else src_rank
+        )
         torch.distributed.broadcast(
-            metadata.physical_to_logical_map, src=src_rank, group=group
+            metadata.physical_to_logical_map, src=global_src, group=group
         )
 
     # Src already rebuilt: skip redundant O(layers*experts*ep_size) recomputation.
@@ -700,7 +720,7 @@ def _compute_logical_to_all_physical_map(
         num_local_gpu_physical_experts = num_physical_experts // ep_size
         prefer_same_node = _prefer_same_node_experts()
         num_gpus_per_node = (
-            get_parallel().ep_size // get_parallel().nnodes
+            get_parallel().ep_size // _eplb_num_nodes()
             if prefer_same_node
             else None
         )
@@ -763,7 +783,7 @@ def compute_logical_to_rank_dispatch_physical_map(
     num_local_gpu_physical_experts = num_physical_experts // ep_size
     prefer_same_node = _prefer_same_node_experts()
     num_gpus_per_node = (
-        get_parallel().ep_size // get_parallel().nnodes if prefer_same_node else None
+        get_parallel().ep_size // _eplb_num_nodes() if prefer_same_node else None
     )
     num_local_node_physical_experts = (
         num_local_gpu_physical_experts * num_gpus_per_node

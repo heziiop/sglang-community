@@ -421,7 +421,11 @@ def update_expert_weights_single_layer(
                     P2POp(
                         op=torch.distributed.irecv,
                         tensor=_get_tensor(temp_buffers, i, dst_expert_location),
-                        peer=src_rank,
+                        peer=(
+                            torch.distributed.get_global_rank(group, src_rank)
+                            if group is not None
+                            else src_rank
+                        ),
                         group=group,
                     )
                     for i in range(num_tensors)
@@ -470,7 +474,11 @@ def update_expert_weights_single_layer(
                     P2POp(
                         op=torch.distributed.isend,
                         tensor=_get_tensor(send_weights, i, src_expert_location),
-                        peer=dst_rank,
+                        peer=(
+                            torch.distributed.get_global_rank(group, dst_rank)
+                            if group is not None
+                            else dst_rank
+                        ),
                         group=group,
                     )
                     for dst_rank in all_dst_ranks
@@ -673,7 +681,7 @@ def _log_p2p_op_metrics(
     for direction, ops in _group_by(all_ops, _get_direction_from_op).items():
         nbytes_of_gpu = [0] * world_size
         for op in ops:
-            nbytes_of_gpu[op.peer] += op.tensor.nbytes
+            nbytes_of_gpu[op.group_peer] += op.tensor.nbytes
         nbytes_of_gpu = torch.tensor(nbytes_of_gpu, dtype=torch.int64)
 
         nbytes_of_node = einops.reduce(

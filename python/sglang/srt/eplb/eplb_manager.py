@@ -373,16 +373,11 @@ class EPLBManager:
         from sglang.srt.utils import is_npu
 
         if is_npu():
-            from sglang.srt.hardware_backend.npu.utils import is_dsv41_a3
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                refresh_mega_moe_operands_after_eplb,
+            )
 
-            if is_dsv41_a3(
-                getattr(self._model_config, "hf_config", self._model_config)
-            ):
-                from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-                    refresh_mega_moe_operands_after_eplb,
-                )
-
-                refresh_mega_moe_operands_after_eplb(self._get_model(), layer_ids)
+            refresh_mega_moe_operands_after_eplb(self._get_model(), layer_ids)
 
     @staticmethod
     def _share_p2l(p2l: torch.Tensor, *, is_owner: bool, cohort_ranks=None) -> None:

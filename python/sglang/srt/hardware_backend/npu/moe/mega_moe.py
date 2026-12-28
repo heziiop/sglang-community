@@ -253,11 +253,11 @@ def prepare_mega_moe_arch22_weights(
 def _refresh_arch22_int4_operands(layer, prefix):
     """Keep W4A8 scale/bias rows address-stable across graph refits and EPLB rebalances."""
     scale_dtype = torch.uint64
+    # EPLB rewrites the rows in place. Pointer equality cannot detect this.
+    cache_attr = f"_mega_moe_{prefix}_prepacked_sb"
+    if hasattr(layer, cache_attr):
+        delattr(layer, cache_attr)
     if getattr(layer, "_dsv41_a3", False):
-        # EPLB rewrites the rows in place. Pointer equality cannot detect this.
-        cache_attr = f"_mega_moe_{prefix}_prepacked_sb"
-        if hasattr(layer, cache_attr):
-            delattr(layer, cache_attr)
         mega_moe, _ = _mega_moe_ops()
         if _is_arch22_ascendc_active(mega_moe):
             scale_dtype = torch.int64
@@ -310,6 +310,16 @@ def _refresh_arch22_int4_operands(layer, prefix):
             dest.copy_(source)
 
 
+def _scale_to_uint64(scale: torch.Tensor, *, int4: bool = False) -> torch.Tensor:
+    """Convert per-channel scales to CANN's UINT64 layout (FP32 bits in low word)."""
+    if scale.dtype not in (torch.int64, torch.uint64):
+        scale = scale.float().contiguous().view(torch.int32).to(torch.int64)
+        scale = scale & 0xFFFFFFFF
+    if int4:
+        scale = scale.view(torch.int64) | (1 << 46)
+    return scale.view(torch.uint64)
+
+
 def _arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.uint64):
     if int4 and quantized:
         prepared = getattr(layer, f"_prebuilt_mega_moe_{prefix}_operands", None)
@@ -349,13 +359,7 @@ def _make_arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.u
         scale_t = scale.flatten(1).contiguous()
         if scale_t.shape[1] != channels:
             raise ValueError(f"arch22 MegaMoE requires per-channel scales for {prefix}")
-        if scale_t.dtype not in (torch.int64, torch.uint64):
-            # CANN consumes one 64-bit word per scale, with FP32 bits in the low word.
-            scale_t = scale_t.float().contiguous().view(torch.int32).to(torch.int64)
-            scale_t = scale_t & 0xFFFFFFFF
-        if int4:
-            scale_t = scale_t.view(torch.int64) | (1 << 46)
-        scale_buf = scale_t.view(scale_dtype).contiguous()
+        scale_buf = _scale_to_uint64(scale_t, int4=int4).view(scale_dtype).contiguous()
         scales = list(scale_buf.unbind(0))
     if int4 and bias is None:
         raise ValueError(f"arch22 MegaMoE W4A8 requires {prefix} compensation bias")
@@ -457,7 +461,7 @@ def _is_arch22_ascendc_active(mega_moe_fn) -> bool:
 
 
 def refresh_mega_moe_operands_after_eplb(model, layer_ids) -> None:
-    """Refresh graph-bound W4A8 MegaMoE scale/bias buffers in place after EPLB rebalance."""
+    """Refresh graph-bound arch22 MegaMoE scale/bias buffers in place after EPLB rebalance."""
     layers = getattr(getattr(model, "model", None), "layers", None)
     if layers is None:
         return
@@ -465,10 +469,17 @@ def refresh_mega_moe_operands_after_eplb(model, layer_ids) -> None:
         if not (0 <= layer_id < len(layers)):
             continue
         experts = getattr(getattr(layers[layer_id], "mlp", None), "experts", None)
-        if not getattr(experts, "_dsv41_a3", False):
+        if experts is None:
             continue
         for prefix in ("w13", "w2"):
-            if (
+            # W8A8 stores BF16 scales, but captured MegaMoE calls read a
+            # separate packed matrix. EPLB changes the contents in place.
+            cached = getattr(experts, f"_mega_moe_{prefix}_prepacked_sb", None)
+            if cached is not None and not cached[0][2] and cached[1] is not None:
+                scale = getattr(experts, f"{prefix}_weight_scale")
+                packed = cached[1]
+                packed.copy_(_scale_to_uint64(scale.flatten(1)).view(packed.dtype))
+            elif (
                 getattr(experts, f"_prebuilt_mega_moe_{prefix}_operands", None)
                 is not None
             ):
@@ -1038,7 +1049,7 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
-    shared_kwargs = {}
+    shared_kwargs = getattr(get_forward(), "npu_mega_moe_shared_args", None) or {}
     routed_scale = 1.0
     dsv41_a3 = getattr(layer, "_dsv41_a3", False)
     if dsv41_a3 and int4 and _is_arch22_ascendc_active(mega_moe):

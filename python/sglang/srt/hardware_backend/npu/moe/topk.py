@@ -13,6 +13,7 @@ from sglang.srt.layers.moe.topk import (
     routing_simulation_enabled,
     select_experts,
 )
+from sglang.srt.runtime_context import get_forward
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -104,9 +105,12 @@ def fused_topk_npu(
             renorm=0 if topk_config.scoring_func == "sigmoid" else renormalize,
             # 1 for sigmoid, 0 for softmax
             norm_type=(0 if topk_config.scoring_func == "softmax" else 1),
+            # MegaMoE adds the unscaled shared expert after the routed sum.
+            # Apply the routed factor here exactly once, before that addition.
             routed_scaling_factor=(
                 topk_config.routed_scaling_factor
                 if topk_config.apply_routed_scaling_factor_on_output
+                or get_forward().npu_mega_moe_shared_args is not None
                 else 1
             ),
             eps=float(1e-20),
